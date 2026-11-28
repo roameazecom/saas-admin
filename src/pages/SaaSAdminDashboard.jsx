@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import PosBannerManager from '../components/PosBannerManager';
 import axios from 'axios';
 import { 
   Shield, Users, Building2, Plus, Edit3, Trash2, CheckCircle2, ChevronRight, 
@@ -643,6 +644,14 @@ export default function SaaSAdminDashboard({ onLogout }) {
             }`}
           >
             <Bell className="w-3.5 h-3.5" /> Broadcasts
+          </button>
+          <button
+            onClick={() => setActiveTab('pos_banner')}
+            className={`px-3.5 py-2 rounded-xl text-xs font-black transition-all cursor-pointer flex items-center gap-1.5 whitespace-nowrap ${
+              activeTab === 'pos_banner' ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-600/30' : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            <Bell className="w-3.5 h-3.5" /> POS Banner
           </button>
           <button
             onClick={() => setActiveTab('audit_logs')}
@@ -1471,6 +1480,10 @@ export default function SaaSAdminDashboard({ onLogout }) {
         )}
 
         {/* TAB 6: AUDIT LOGS */}
+        {activeTab === 'pos_banner' && (
+          <PosBannerManager vendors={vendors} />
+        )}
+
         {activeTab === 'audit_logs' && (
           <div className="space-y-6">
             <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5">

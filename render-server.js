@@ -18,7 +18,7 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 
 // ── Middleware ────────────────────────────────────────────────────────────────
-app.use(express.json());
+app.use(express.json({ limit: '2mb' }));
 app.use(express.urlencoded({ extended: true }));
 
 // CORS
@@ -246,6 +246,69 @@ function gatewayValueFor(field, row, claims, scope) {
   return row[field] !== undefined ? row[field] : null;
 }
 
+// ── Tenant-safe gateway upsert ──────────────────────────────────────────────────
+// Every POS numbers its rows from 1, so a POS row id can already belong to ANOTHER restaurant in
+// the shared cloud. Rules (per row, a failing row never stops the rest):
+//   • id free in the cloud            → insert with that id
+//   • id owned by this restaurant      → update it
+//   • id owned by another restaurant   → never touch it; store as a new cloud row instead when the row
+//                                        can be found again on the next upload (REMAP_KEYS), else skip
+//   • same row stored earlier under a new id (matched by REMAP_KEYS) → update that one
+// References are translated to the cloud ids chosen in this upload (bill → its items, cancellations)
+// and staff/table references that do not belong to this restaurant are cleared (no FK failures, no
+// cross-restaurant links). Accepted ids are always the POS's own ids, so the POS marks them synced.
+const REMAP_KEYS = {
+  orders: ['sync_uuid'],
+  order_items: ['sync_uuid'],
+  checkout_settlements: ['sync_uuid'],
+  cancellations_log: ['order_id', 'item_name', 'created_at'],
+  attendance: ['user_id', 'punch_in'],
+  expenses: ['title', 'amount', 'created_at'],
+  pos_sessions: ['user_id', 'opened_at']
+};
+const ORDER_CHILD_TABLES = new Set(['order_items', 'checkout_settlements', 'cancellations_log']);
+const USER_REF = { orders: 'user_id', attendance: 'user_id', pos_sessions: 'user_id', checkout_settlements: 'created_by_user_id', cancellations_log: 'cancelled_by' };
+
+async function rowOwners(db, tableName, ids, available) {
+  const owners = new Map();
+  if (!ids.length) return owners;
+  const marks = ids.map(() => '?').join(',');
+  let rows;
+  if (available.has('vendor_id')) {
+    [rows] = await db.query(`SELECT id, vendor_id FROM ${tableName} WHERE id IN (${marks})`, ids);
+  } else if (available.has('order_id')) {
+    [rows] = await db.query(`SELECT t.id, o.vendor_id FROM ${tableName} t LEFT JOIN orders o ON o.id = t.order_id WHERE t.id IN (${marks})`, ids);
+  } else {
+    [rows] = await db.query(`SELECT id FROM ${tableName} WHERE id IN (${marks})`, ids);
+  }
+  for (const r of rows) owners.set(Number(r.id), r.vendor_id == null ? null : Number(r.vendor_id));
+  return owners;
+}
+
+async function findByRemapKey(db, tableName, keyCols, values, vendorId, available) {
+  if (!keyCols.every((k) => available.has(k) && values[k] !== null && values[k] !== undefined && values[k] !== '')) return null;
+  const where = keyCols.map((k) => `t.${k} = ?`);
+  const params = keyCols.map((k) => values[k]);
+  let sql;
+  if (available.has('vendor_id')) sql = `SELECT t.id FROM ${tableName} t WHERE ${where.join(' AND ')} AND t.vendor_id = ? LIMIT 1`;
+  else if (available.has('order_id')) sql = `SELECT t.id FROM ${tableName} t JOIN orders o ON o.id = t.order_id WHERE ${where.join(' AND ')} AND o.vendor_id = ? LIMIT 1`;
+  else return null;
+  const [rows] = await db.query(sql, [...params, vendorId]);
+  return rows && rows[0] ? Number(rows[0].id) : null;
+}
+
+async function belongsToVendor(db, table, id, vendorId, cache) {
+  const key = `${table}:${id}`;
+  if (cache.has(key)) return cache.get(key);
+  let ok = false;
+  try {
+    const [rows] = await db.query(`SELECT id FROM ${table} WHERE id = ? AND vendor_id = ? LIMIT 1`, [id, vendorId]);
+    ok = rows.length > 0;
+  } catch (e) { ok = false; }
+  cache.set(key, ok);
+  return ok;
+}
+
 async function upsertGatewayRows(db, tableName, rows, claims, scope, context = {}) {
   const spec = SYNC_GATEWAY_TABLES[tableName];
   if (!spec || !Array.isArray(rows) || rows.length === 0) {
@@ -261,53 +324,127 @@ async function upsertGatewayRows(db, tableName, rows, claims, scope, context = {
   const insertColumns = spec.columns.filter((field) => available.has(field));
   const updateColumns = spec.updateColumns.filter((field) => available.has(field) && field !== 'id');
   if (!insertColumns.includes('id')) return { count: 0, ids: [], warning: `${tableName.toUpperCase()}_ID_COLUMN_MISSING` };
+  // The cloud may have vendor_id although the POS spec does not list it (e.g. order_items): always fill it.
+  if (available.has('vendor_id') && !insertColumns.includes('vendor_id')) insertColumns.push('vendor_id');
+
+  const vendorId = Number(claims.vendorId);
+  context.idMap = context.idMap || {};
+  const idMap = (context.idMap[tableName] = context.idMap[tableName] || new Map());
+  const refCache = (context.refCache = context.refCache || new Map());
+  const remapKeys = REMAP_KEYS[tableName] || null;
 
   let count = 0;
   let scopeMismatchCount = 0;
+  let conflictCount = 0;
+  let remapCount = 0;
+  const errors = [];
   const ids = [];
+
+  // Who owns these ids in the cloud right now (one query for the whole batch)
+  const batchIds = rows.map((r) => cleanPositiveInt(r && r.id)).filter(Boolean);
+  const owners = await rowOwners(db, tableName, batchIds, available).catch(() => new Map());
 
   for (const row of rows) {
     const rowId = cleanPositiveInt(row && row.id);
     if (!rowId) continue;
 
     // Vendor guard — reject spoofed vendor rows
-    if (row.vendor_id !== undefined && row.vendor_id !== null && Number(row.vendor_id) !== Number(claims.vendorId)) continue;
+    if (row.vendor_id !== undefined && row.vendor_id !== null && Number(row.vendor_id) !== vendorId) continue;
 
     // Branch scope guard — reject rows whose restaurant_id or location_id conflicts with declared scope
     const scopeRestaurantId = cleanPositiveInt(scope.restaurant_id);
     const scopeLocationId   = cleanPositiveInt(scope.location_id);
     if (scopeRestaurantId && row.restaurant_id !== undefined && row.restaurant_id !== null) {
-      if (cleanPositiveInt(row.restaurant_id) !== scopeRestaurantId) {
-        scopeMismatchCount++;
-        continue;
-      }
+      if (cleanPositiveInt(row.restaurant_id) !== scopeRestaurantId) { scopeMismatchCount++; continue; }
     }
     if (scopeLocationId && row.location_id !== undefined && row.location_id !== null) {
-      if (cleanPositiveInt(row.location_id) !== scopeLocationId) {
-        scopeMismatchCount++;
-        continue;
-      }
+      if (cleanPositiveInt(row.location_id) !== scopeLocationId) { scopeMismatchCount++; continue; }
     }
 
     if ((tableName === 'order_items' || tableName === 'checkout_settlements') && context.orderIds && !context.orderIds.has(cleanPositiveInt(row.order_id))) continue;
 
-    const values = insertColumns.map((field) => gatewayValueFor(field, row, claims, scope));
-    const updateSql = updateColumns.length
-      ? ` ON DUPLICATE KEY UPDATE ${updateColumns.map((field) => `${field}=VALUES(${field})`).join(', ')}`
-      : '';
+    try {
+      const values = {};
+      for (const field of insertColumns) values[field] = gatewayValueFor(field, row, claims, scope);
 
-    await db.query(
-      `INSERT INTO ${tableName} (${insertColumns.join(', ')}) VALUES (${insertColumns.map(() => '?').join(', ')})${updateSql}`,
-      values
-    );
-    count++;
-    ids.push(rowId);
+      // Bill references → the cloud id this bill got (possibly a new one), and it must be this restaurant's bill
+      if (ORDER_CHILD_TABLES.has(tableName) && values.order_id != null) {
+        const localOrderId = cleanPositiveInt(values.order_id);
+        let mapped = context.idMap.orders && context.idMap.orders.get(localOrderId);
+        // Bill uploaded in an earlier batch under a new cloud id: find it by the bill's sync_uuid.
+        if (!mapped && row.order_sync_uuid) {
+          const [byUuid] = await db.query('SELECT id FROM orders WHERE sync_uuid = ? AND vendor_id = ? LIMIT 1', [row.order_sync_uuid, vendorId]);
+          if (byUuid && byUuid[0]) mapped = Number(byUuid[0].id);
+        }
+        const cloudOrderId = mapped || localOrderId;
+        if (!(await belongsToVendor(db, 'orders', cloudOrderId, vendorId, refCache))) { conflictCount++; continue; }
+        values.order_id = cloudOrderId;
+      }
+      // Staff and table references must point at this restaurant's own rows, else they are cleared
+      const userCol = USER_REF[tableName];
+      if (userCol && available.has(userCol) && values[userCol] != null) {
+        const uid = (context.idMap.users && context.idMap.users.get(cleanPositiveInt(values[userCol]))) || cleanPositiveInt(values[userCol]);
+        values[userCol] = uid && (await belongsToVendor(db, 'users', uid, vendorId, refCache)) ? uid : null;
+      }
+      if (tableName === 'orders' && available.has('table_id') && values.table_id != null) {
+        const tid = cleanPositiveInt(values.table_id);
+        values.table_id = tid && (await belongsToVendor(db, 'restaurant_tables', tid, vendorId, refCache)) ? tid : null;
+      }
+
+      // Where does this row live in the cloud?
+      let targetId = null;      // existing cloud row of this restaurant to update
+      let insertWithId = true;  // insert using the POS id
+      const remapped = remapKeys ? await findByRemapKey(db, tableName, remapKeys, values, vendorId, available) : null;
+      const owner = owners.has(rowId) ? owners.get(rowId) : undefined;
+      if (remapped) {
+        targetId = remapped;
+      } else if (owner === undefined) {
+        targetId = null; insertWithId = true;                      // id is free
+      } else if (owner === vendorId) {
+        targetId = rowId;                                           // our own row
+      } else if (remapKeys && remapKeys.every((k) => values[k] !== null && values[k] !== undefined && values[k] !== '')) {
+        targetId = null; insertWithId = false;                      // id belongs to someone else → new cloud row
+      } else {
+        conflictCount++;                                            // cannot store safely; stays unsynced on the POS
+        continue;
+      }
+
+      let cloudId;
+      if (targetId) {
+        const setCols = updateColumns.filter((f) => f in values || available.has(f));
+        if (setCols.length) {
+          await db.query(
+            `UPDATE ${tableName} SET ${setCols.map((f) => `${f} = ?`).join(', ')} WHERE id = ?`,
+            [...setCols.map((f) => (f in values ? values[f] : gatewayValueFor(f, row, claims, scope))), targetId]
+          );
+        }
+        cloudId = targetId;
+      } else {
+        const cols = insertColumns.filter((f) => insertWithId || f !== 'id');
+        const [res] = await db.query(
+          `INSERT INTO ${tableName} (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`,
+          cols.map((f) => values[f])
+        );
+        cloudId = insertWithId ? rowId : Number(res.insertId);
+        if (!insertWithId) remapCount++;
+      }
+      idMap.set(rowId, cloudId);
+      if (cloudId !== rowId) refCache.set(`${tableName}:${cloudId}`, true);
+      else refCache.set(`${tableName}:${rowId}`, true);
+      count++;
+      ids.push(rowId);
+    } catch (err) {
+      if (errors.length < 5) errors.push(`#${rowId}: ${err.message}`);
+    }
   }
 
   const result = { count, ids };
-  if (scopeMismatchCount > 0) {
-    result.warning = `ROW_SCOPE_MISMATCH_SKIPPED:${scopeMismatchCount}`;
-  }
+  const warn = [];
+  if (scopeMismatchCount > 0) warn.push(`ROW_SCOPE_MISMATCH_SKIPPED:${scopeMismatchCount}`);
+  if (conflictCount > 0) warn.push(`ID_OWNED_BY_OTHER_RESTAURANT_SKIPPED:${conflictCount}`);
+  if (remapCount > 0) warn.push(`STORED_UNDER_NEW_CLOUD_ID:${remapCount}`);
+  if (errors.length) warn.push(`ROW_ERRORS:${errors.join(' ; ')}`);
+  if (warn.length) result.warning = warn.join(' | ');
   return result;
 }
 
@@ -684,21 +821,25 @@ app.post('/api/sync/gateway', async (req, res) => {
   let totalAccepted = 0;
 
   try {
-    const orderResult = await upsertGatewayRows(db, 'orders', incomingTables.orders, claims, scope);
-    uploaded.orders = orderResult.count;
-    accepted.orders = orderResult.ids;
-    if (orderResult.warning) warnings.orders = orderResult.warning;
-    totalAccepted += orderResult.count;
-
-    const orderIds = new Set(orderResult.ids.map((id) => cleanPositiveInt(id)).filter(Boolean));
-    const context = { orderIds };
-
-    for (const tableName of Object.keys(SYNC_GATEWAY_TABLES).filter((name) => name !== 'orders')) {
-      const result = await upsertGatewayRows(db, tableName, incomingTables[tableName], claims, scope, context);
+    // Staff, outlets, tables and menu first (bills point at them), then bills, then everything that points at bills.
+    const MASTER_FIRST = ['users', 'roles', 'locations', 'restaurant_details', 'restaurant_areas', 'restaurant_tables', 'categories', 'menu_items', 'inventory_items', 'customers'];
+    const context = {};
+    const record = (tableName, result) => {
       uploaded[tableName] = result.count;
       accepted[tableName] = result.ids;
       if (result.warning) warnings[tableName] = result.warning;
       totalAccepted += result.count;
+    };
+    for (const tableName of MASTER_FIRST.filter((name) => SYNC_GATEWAY_TABLES[name])) {
+      record(tableName, await upsertGatewayRows(db, tableName, incomingTables[tableName], claims, scope, context));
+    }
+
+    const orderResult = await upsertGatewayRows(db, 'orders', incomingTables.orders, claims, scope, context);
+    record('orders', orderResult);
+    context.orderIds = new Set(orderResult.ids.map((id) => cleanPositiveInt(id)).filter(Boolean));
+
+    for (const tableName of Object.keys(SYNC_GATEWAY_TABLES).filter((name) => name !== 'orders' && !MASTER_FIRST.includes(name))) {
+      record(tableName, await upsertGatewayRows(db, tableName, incomingTables[tableName], claims, scope, context));
     }
 
     return res.json({
@@ -1402,6 +1543,125 @@ app.delete('/api/announcements/:id', requireSaasAdminMiddleware, async (req, res
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+
+// ── POS dashboard banner ─────────────────────────────────────────────────────
+// Managed here; every POS downloads it once each morning and keeps a local copy for offline use.
+const BANNER_LIMITS = { title: 120, message: 300, ctaLabel: 40, url: 500, imageBytes: 700 * 1024 };
+let bannerTableReady = false;
+async function ensureBannerTable() {
+  if (bannerTableReady) return;
+  await getDb().query(`CREATE TABLE IF NOT EXISTS saas_pos_banners (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    title VARCHAR(120) NOT NULL,
+    message VARCHAR(300) NULL,
+    image_data MEDIUMTEXT NULL,
+    image_url VARCHAR(500) NULL,
+    cta_label VARCHAR(40) NULL,
+    cta_url VARCHAR(500) NULL,
+    theme VARCHAR(20) NOT NULL DEFAULT 'brand',
+    target_vendor_id INT NULL,
+    starts_on DATE NULL,
+    ends_on DATE NULL,
+    is_active TINYINT NOT NULL DEFAULT 1,
+    priority INT NOT NULL DEFAULT 0,
+    created_by VARCHAR(150) NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    INDEX idx_saas_pos_banners_active (is_active, target_vendor_id)
+  )`);
+  bannerTableReady = true;
+}
+
+function cleanBanner(body) {
+  const str = (v, max) => (v === undefined || v === null || String(v).trim() === '' ? null : String(v).trim().slice(0, max));
+  const httpUrl = (v) => { const u = str(v, BANNER_LIMITS.url); return u && /^https?:\/\//i.test(u) ? u : null; };
+  const date = (v) => (v && /^\d{4}-\d{2}-\d{2}$/.test(String(v)) ? String(v) : null);
+  const image = body.image_data ? String(body.image_data) : null;
+  if (image && (!/^data:image\/(png|jpe?g|webp|gif);base64,/i.test(image) || image.length > BANNER_LIMITS.imageBytes * 1.37)) {
+    const err = new Error('Image must be PNG, JPG, WEBP or GIF and under 700 KB.'); err.status = 400; throw err;
+  }
+  const title = str(body.title, BANNER_LIMITS.title);
+  if (!title) { const err = new Error('Title is required.'); err.status = 400; throw err; }
+  const startsOn = date(body.starts_on), endsOn = date(body.ends_on);
+  if (startsOn && endsOn && endsOn < startsOn) { const err = new Error('End date is before start date.'); err.status = 400; throw err; }
+  return {
+    title, message: str(body.message, BANNER_LIMITS.message), image_data: image, image_url: httpUrl(body.image_url),
+    cta_label: str(body.cta_label, BANNER_LIMITS.ctaLabel), cta_url: httpUrl(body.cta_url),
+    theme: ['brand', 'info', 'offer', 'alert'].includes(body.theme) ? body.theme : 'brand',
+    target_vendor_id: Number(body.target_vendor_id) > 0 ? Number(body.target_vendor_id) : null,
+    starts_on: startsOn, ends_on: endsOn,
+    is_active: body.is_active === false || body.is_active === 0 || body.is_active === '0' ? 0 : 1,
+    priority: Number.isInteger(Number(body.priority)) ? Number(body.priority) : 0
+  };
+}
+
+// Admin: list (images omitted from the list; fetched per banner when editing)
+app.get('/api/pos-banners', requireSaasAdminMiddleware, async (req, res) => {
+  try {
+    await ensureBannerTable();
+    const [rows] = await getDb().query(`SELECT id, title, message, image_url, (image_data IS NOT NULL) AS has_image, cta_label, cta_url, theme,
+      target_vendor_id, starts_on, ends_on, is_active, priority, created_by, updated_at FROM saas_pos_banners ORDER BY updated_at DESC`);
+    res.json(rows);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.get('/api/pos-banners/:id', requireSaasAdminMiddleware, async (req, res) => {
+  try {
+    await ensureBannerTable();
+    const [rows] = await getDb().query('SELECT * FROM saas_pos_banners WHERE id = ?', [req.params.id]);
+    if (!rows.length) return res.status(404).json({ error: 'Banner not found' });
+    res.json(rows[0]);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// Admin: create (no id) or update (id)
+app.post('/api/pos-banners', requireSaasAdminMiddleware, async (req, res) => {
+  try {
+    await ensureBannerTable();
+    const b = cleanBanner(req.body || {});
+    const keepImage = req.body && req.body.id && req.body.keep_image === true && !b.image_data;
+    const cols = ['title', 'message', 'image_url', 'cta_label', 'cta_url', 'theme', 'target_vendor_id', 'starts_on', 'ends_on', 'is_active', 'priority'];
+    if (!keepImage) cols.push('image_data');
+    if (req.body && req.body.id) {
+      await getDb().query(`UPDATE saas_pos_banners SET ${cols.map((c) => `${c} = ?`).join(', ')} WHERE id = ?`, [...cols.map((c) => b[c]), req.body.id]);
+      return res.json({ success: true, id: Number(req.body.id) });
+    }
+    const [r] = await getDb().query(
+      `INSERT INTO saas_pos_banners (${cols.join(', ')}, created_by) VALUES (${cols.map(() => '?').join(', ')}, ?)`,
+      [...cols.map((c) => b[c]), req.saasAdmin?.email || 'Super Admin']
+    );
+    res.json({ success: true, id: r.insertId });
+  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
+});
+
+app.delete('/api/pos-banners/:id', requireSaasAdminMiddleware, async (req, res) => {
+  try {
+    await ensureBannerTable();
+    await getDb().query('DELETE FROM saas_pos_banners WHERE id = ?', [req.params.id]);
+    res.json({ success: true });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// POS: the banner for this restaurant today. The POS must send its vendor id AND vendor code
+// (both in its local config) so one restaurant can't read another's targeted banners.
+app.get('/api/pos/banner', async (req, res) => {
+  try {
+    const vendorId = Number(req.query.vendor_id);
+    const vendorCode = String(req.query.vendor_code || '').trim();
+    if (!vendorId || !vendorCode) return res.status(400).json({ error: 'vendor_id and vendor_code are required' });
+    const [v] = await getDb().query('SELECT id FROM vendors WHERE id = ? AND vendor_code = ? LIMIT 1', [vendorId, vendorCode]);
+    if (!v.length) return res.status(403).json({ error: 'Unknown restaurant' });
+    await ensureBannerTable();
+    const [rows] = await getDb().query(`SELECT id, title, message, image_data, image_url, cta_label, cta_url, theme, ends_on, updated_at
+      FROM saas_pos_banners
+      WHERE is_active = 1 AND (target_vendor_id IS NULL OR target_vendor_id = ?)
+        AND (starts_on IS NULL OR starts_on <= CURDATE()) AND (ends_on IS NULL OR ends_on >= CURDATE())
+      ORDER BY (target_vendor_id IS NULL) ASC, priority DESC, updated_at DESC LIMIT 1`, [vendorId]);
+    const b = rows[0] || null;
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ banner: b, version: b ? `${b.id}:${b.updated_at}` : 'none' });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
 
 // ── GET /api/audit-logs ───────────────────────────────────────────────────────
 app.get('/api/audit-logs', requireSaasAdminMiddleware, async (req, res) => {

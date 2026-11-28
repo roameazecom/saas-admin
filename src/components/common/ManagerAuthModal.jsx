@@ -1,28 +1,25 @@
 import { useState } from 'react';
 import { X, Lock, MessageSquare } from 'lucide-react';
-import { usePosStore } from '../../store/posStore';
 import toast from 'react-hot-toast';
 
 export default function ManagerAuthModal({ isOpen, onClose, onConfirm, itemName, role, requirePin = false }) {
-  const { restaurantDetails } = usePosStore();
   const [pin, setPin] = useState('');
   const [reason, setReason] = useState('Changed Mind');
   const [customReason, setCustomReason] = useState('');
 
   if (!isOpen) return null;
 
-  const isManagerOrAdmin = role === 'manager' || role === 'admin';
+  const isManagerOrAdmin = ['manager', 'admin', 'owner', 'super_admin'].includes(String(role || '').toLowerCase());
 
   const handleSubmit = (e) => {
     e.preventDefault();
 
-    // Verify PIN against restaurant daily PIN if required and not manager/admin
-    if (requirePin && !isManagerOrAdmin) {
-      const validPin = restaurantDetails?.daily_pin || '1234';
-      if (pin !== validPin) {
-        toast.error('Invalid Manager Daily PIN!');
-        return;
-      }
+    // The manager/admin PIN is verified by the server (the old check compared against the
+    // restaurant daily PIN in the browser, which customers also know). Only check it was entered.
+    const approvalPin = requirePin && !isManagerOrAdmin ? pin.trim() : undefined;
+    if (requirePin && !isManagerOrAdmin && !approvalPin) {
+      toast.error('Enter a manager or admin PIN.');
+      return;
     }
 
     const finalReason = reason === 'Other' ? customReason || 'Other reason' : reason;
@@ -31,7 +28,7 @@ export default function ManagerAuthModal({ isOpen, onClose, onConfirm, itemName,
       return;
     }
 
-    onConfirm(finalReason);
+    onConfirm(finalReason, approvalPin);
     setPin('');
     setCustomReason('');
     onClose();
@@ -75,7 +72,7 @@ export default function ManagerAuthModal({ isOpen, onClose, onConfirm, itemName,
           {requirePin && !isManagerOrAdmin && (
             <div>
               <label className="block text-xs font-black uppercase text-slate-700 tracking-wider mb-1.5">
-                Manager Daily PIN
+                Manager / Admin PIN
               </label>
               <input
                 type="password"
