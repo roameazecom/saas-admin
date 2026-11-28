@@ -98,7 +98,8 @@ function generateSyncToken(vendorId, vendorCode) {
   return `saas.sync.${payload}.${sig}`;
 }
 
-function verifySyncToken(rawToken) {
+// graceSeconds > 0 accepts a correctly signed token that expired at most that long ago (token renewal only).
+function verifySyncToken(rawToken, { graceSeconds = 0 } = {}) {
   if (!rawToken || typeof rawToken !== 'string') return null;
   const parts = rawToken.split('.');
   if (parts.length !== 4 || parts[0] !== 'saas' || parts[1] !== 'sync') return null;
@@ -110,7 +111,7 @@ function verifySyncToken(rawToken) {
   try {
     const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
     if (payload.type !== 'vendor_sync') return null;
-    if (payload.exp && payload.exp < Math.floor(Date.now() / 1000)) return null;
+    if (payload.exp && payload.exp + graceSeconds < Math.floor(Date.now() / 1000)) return null;
     return payload;
   } catch (e) {
     return null;
@@ -796,6 +797,34 @@ app.get('/api/sync/gateway/restore', async (req, res) => {
   }
 });
 
+
+// ── POST /api/sync/token/refresh — a POS renews its 30-day sync token ──────────
+// Sync tokens were only issued at activation, so every POS stopped uploading after 30 days.
+// Accepts this POS's own correctly signed token, even if it expired up to 180 days ago, and only
+// for an active restaurant whose code still matches. Returns a fresh 30-day token.
+const SYNC_TOKEN_RENEW_GRACE_SECONDS = 180 * 24 * 60 * 60;
+app.post('/api/sync/token/refresh', async (req, res) => {
+  const authHeader = String(req.headers['authorization'] || '');
+  const token = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
+  const claims = verifySyncToken(token, { graceSeconds: SYNC_TOKEN_RENEW_GRACE_SECONDS });
+  if (!claims || !claims.vendorId) {
+    return res.status(401).json({ success: false, code: 'INVALID_SYNC_TOKEN', error: 'Sync token cannot be renewed. Please re-activate this POS.' });
+  }
+  try {
+    const [rows] = await getDb().query('SELECT id, vendor_code, status FROM vendors WHERE id = ? LIMIT 1', [claims.vendorId]);
+    const vendor = rows && rows[0];
+    const inactive = vendor && ['suspended', 'inactive', 'blocked'].includes(String(vendor.status || '').toLowerCase());
+    if (!vendor || inactive || (claims.vendorCode && vendor.vendor_code !== claims.vendorCode)) {
+      return res.status(403).json({ success: false, code: 'SYNC_TOKEN_RENEW_REFUSED', error: 'This restaurant is not active or its code changed. Please re-activate this POS.' });
+    }
+    const fresh = generateSyncToken(vendor.id, vendor.vendor_code);
+    const exp = JSON.parse(Buffer.from(fresh.split('.')[2], 'base64url').toString('utf8')).exp;
+    await audit('SYNC_TOKEN_RENEWED', 'Vendor #' + vendor.id + ' POS renewed its sync token');
+    return res.json({ success: true, sync_token: fresh, expires_at: new Date(exp * 1000).toISOString() });
+  } catch (err) {
+    return res.status(500).json({ success: false, code: 'SYNC_TOKEN_RENEW_FAILED', error: err.message });
+  }
+});
 
 // ── POST /api/sync/gateway (HTTPS Sync Gateway for packaged POS clients) ──────
 app.post('/api/sync/gateway', async (req, res) => {
