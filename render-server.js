@@ -798,6 +798,58 @@ app.get('/api/sync/gateway/restore', async (req, res) => {
 });
 
 
+// ── Restaurant login accounts (owner / admin / manager) ─────────────────────────
+// Used for the online owner dashboard (apn.happypiecafe.in/owner) and the counter. SaaS admins can
+// see who can log in and set a new password when the owner forgot it. The password is typed by the
+// SaaS admin, stored only as a bcrypt hash, never logged; the person's online sessions end and any
+// login lockout is cleared.
+const LOGIN_ACCOUNT_ROLES = ['admin', 'owner', 'super_admin', 'manager'];
+app.get('/api/vendors/:id/login-accounts', requireSaasAdminMiddleware, async (req, res) => {
+  try {
+    const vendorId = cleanPositiveInt(req.params.id);
+    if (!vendorId) return res.status(400).json({ error: 'Invalid restaurant' });
+    const [rows] = await getDb().query(
+      `SELECT id, name, email, phone, role, password_hash FROM users
+       WHERE vendor_id = ? AND LOWER(role) IN (${LOGIN_ACCOUNT_ROLES.map(() => '?').join(', ')})
+         AND COALESCE(email, '') != 'qr-orders@pos.local'
+       ORDER BY FIELD(LOWER(role), 'owner', 'super_admin', 'admin', 'manager'), id`,
+      [vendorId, ...LOGIN_ACCOUNT_ROLES]
+    );
+    res.json(rows.map((u) => ({ id: u.id, name: u.name, email: u.email || null, phone: u.phone || null, role: u.role, has_password: !!(u.password_hash && String(u.password_hash).trim()) })));
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/vendors/:id/login-accounts/:userId/password', requireSaasAdminMiddleware, async (req, res) => {
+  try {
+    const vendorId = cleanPositiveInt(req.params.id);
+    const userId = cleanPositiveInt(req.params.userId);
+    const password = String((req.body && req.body.password) || '');
+    if (!vendorId || !userId) return res.status(400).json({ error: 'Invalid restaurant or user' });
+    if (password.length < 8) return res.status(400).json({ error: 'Password must be at least 8 characters.' });
+    if (/^\d+$/.test(password)) return res.status(400).json({ error: 'Use letters and numbers, not only digits.' });
+    if (password.length > 200) return res.status(400).json({ error: 'Password is too long.' });
+    const db = getDb();
+    const [users] = await db.query(
+      `SELECT id, name, email, phone, role FROM users WHERE id = ? AND vendor_id = ? AND LOWER(role) IN (${LOGIN_ACCOUNT_ROLES.map(() => '?').join(', ')}) LIMIT 1`,
+      [userId, vendorId, ...LOGIN_ACCOUNT_ROLES]
+    );
+    const user = users && users[0];
+    if (!user) return res.status(404).json({ error: 'Login account not found for this restaurant.' });
+    await db.query('UPDATE users SET password_hash = ? WHERE id = ? AND vendor_id = ?', [hashPassword(password), userId, vendorId]);
+    // End this person's online sessions and clear lockouts for their email/phone.
+    await db.query('UPDATE cloud_sessions SET revoked_at = NOW() WHERE user_id = ? AND vendor_id = ? AND revoked_at IS NULL', [userId, vendorId]).catch(() => {});
+    const [v] = await db.query('SELECT vendor_code FROM vendors WHERE id = ? LIMIT 1', [vendorId]);
+    const code = v && v[0] && v[0].vendor_code ? String(v[0].vendor_code).toLowerCase() : null;
+    if (code) {
+      for (const ident of [user.email, user.phone].filter(Boolean)) {
+        await db.query('DELETE FROM cloud_login_lockouts WHERE lock_key = ?', [`acct:${code}:${String(ident).trim().toLowerCase()}`]).catch(() => {});
+      }
+    }
+    await audit('LOGIN_PASSWORD_RESET', 'Vendor #' + vendorId + ': password set for user #' + userId + ' (' + (user.email || user.phone || user.name) + ')');
+    res.json({ success: true, user: { id: user.id, name: user.name, email: user.email || null, phone: user.phone || null } });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
 // ── POST /api/sync/token/refresh — a POS renews its 30-day sync token ──────────
 // Sync tokens were only issued at activation, so every POS stopped uploading after 30 days.
 // Accepts this POS's own correctly signed token, even if it expired up to 180 days ago, and only

@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react';
 import PosBannerManager from '../components/PosBannerManager';
+import LoginAccounts from '../components/LoginAccounts';
 import axios from 'axios';
 import { 
   Shield, Users, Building2, Plus, Edit3, Trash2, CheckCircle2, ChevronRight, 
@@ -1068,6 +1069,9 @@ export default function SaaSAdminDashboard({ onLogout }) {
                   </div>
 
                   <div className="p-6 space-y-6 overflow-y-auto max-h-[600px]">
+                    {/* Owner / admin / manager logins and password reset */}
+                    <LoginAccounts vendor={selectedVendor} />
+
                     {/* Restaurant Master Details Card */}
                     <div className="bg-slate-950 border border-slate-800 rounded-2xl p-4 flex justify-between items-start flex-wrap gap-4">
                       <div className="space-y-1">
