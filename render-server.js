@@ -878,6 +878,108 @@ app.post('/api/sync/token/refresh', async (req, res) => {
   }
 });
 
+// ── Customer QR ordering through the gateway (packaged POS clients) ───────────────
+// A packaged POS has no direct cloud-database access, so its QR bridge uses these three calls.
+// Every call is tied to the POS's own sync token and only ever touches that restaurant's rows.
+//   POST /api/sync/qr/tokens     upload table QR token HASHES (never raw tokens)
+//   POST /api/sync/qr/inbox      collect new customer orders (marked 'pending_acceptance' = POS has it)
+//   POST /api/sync/qr/decisions  accepted / rejected decisions, so the customer sees them
+const QR_TOKEN_HASH = /^[a-f0-9]{64}$/;
+const QR_ORDER_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+function qrGatewayClaims(req, res) {
+  const authHeader = String(req.headers['authorization'] || '');
+  const claims = authHeader.toLowerCase().startsWith('bearer ') ? verifySyncToken(authHeader.slice(7).trim()) : null;
+  if (!claims || !claims.vendorId) {
+    res.status(401).json({ success: false, code: 'INVALID_SYNC_TOKEN', error: 'Invalid or expired sync token' });
+    return null;
+  }
+  return claims;
+}
+const qrDate = (v) => (v ? String(v).replace('T', ' ').slice(0, 19) : null);
+
+app.post('/api/sync/qr/tokens', async (req, res) => {
+  const claims = qrGatewayClaims(req, res); if (!claims) return;
+  const vendorId = Number(claims.vendorId);
+  const tokens = Array.isArray(req.body && req.body.tokens) ? req.body.tokens.slice(0, 200) : [];
+  const db = getDb();
+  const accepted = []; const skipped = [];
+  for (const t of tokens) {
+    const hash = String((t && t.token_hash) || '').toLowerCase();
+    const status = ['active', 'revoked', 'expired'].includes(t && t.status) ? t.status : null;
+    const tableId = cleanPositiveInt(t && t.table_id);
+    if (!QR_TOKEN_HASH.test(hash) || !status || !tableId) { skipped.push(hash || null); continue; }
+    try {
+      const [existing] = await db.query('SELECT id, vendor_id FROM customer_table_tokens WHERE token_hash = ? LIMIT 1', [hash]);
+      const label = t.table_label ? String(t.table_label).slice(0, 50) : null;
+      const locationId = cleanPositiveInt(t.location_id);
+      if (existing && existing.length) {
+        if (Number(existing[0].vendor_id) !== vendorId) { skipped.push(hash); continue; } // another restaurant's token
+        await db.query(
+          'UPDATE customer_table_tokens SET status = ?, expires_at = ?, revoked_at = ?, table_id = ?, table_label = ?, location_id = ? WHERE id = ? AND vendor_id = ?',
+          [status, qrDate(t.expires_at), qrDate(t.revoked_at), tableId, label, locationId, existing[0].id, vendorId]
+        );
+      } else {
+        await db.query(
+          'INSERT INTO customer_table_tokens (token_hash, vendor_id, location_id, table_id, table_label, status, expires_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+          [hash, vendorId, locationId, tableId, label, status, qrDate(t.expires_at), qrDate(t.revoked_at)]
+        );
+      }
+      accepted.push(hash);
+    } catch (e) {
+      skipped.push(hash);
+    }
+  }
+  res.json({ success: true, accepted, skipped: skipped.length });
+});
+
+app.post('/api/sync/qr/inbox', async (req, res) => {
+  const claims = qrGatewayClaims(req, res); if (!claims) return;
+  const vendorId = Number(claims.vendorId);
+  const locationId = cleanPositiveInt(req.body && req.body.location_id);
+  try {
+    const db = getDb();
+    const [rows] = await db.query(
+      `SELECT id, order_uuid, location_id, table_id, table_label, customer_name, customer_phone, items_json, estimated_total, status, created_at
+       FROM customer_order_inbox
+       WHERE vendor_id = ? AND status IN ('new', 'pending_acceptance') AND (location_id = ? OR location_id IS NULL)
+       ORDER BY id ASC LIMIT 50`,
+      [vendorId, locationId]
+    );
+    const fresh = rows.filter((r) => r.status === 'new').map((r) => r.id);
+    if (fresh.length) {
+      await db.query(
+        `UPDATE customer_order_inbox SET status = 'pending_acceptance' WHERE vendor_id = ? AND status = 'new' AND id IN (${fresh.map(() => '?').join(', ')})`,
+        [vendorId, ...fresh]
+      );
+    }
+    res.json({ success: true, orders: rows });
+  } catch (e) {
+    if (/doesn't exist/i.test(e.message)) return res.json({ success: true, orders: [] });
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
+app.post('/api/sync/qr/decisions', async (req, res) => {
+  const claims = qrGatewayClaims(req, res); if (!claims) return;
+  const vendorId = Number(claims.vendorId);
+  const decisions = Array.isArray(req.body && req.body.decisions) ? req.body.decisions.slice(0, 100) : [];
+  const db = getDb();
+  const updated = [];
+  for (const d of decisions) {
+    const uuid = String((d && d.order_uuid) || '').toLowerCase();
+    if (!QR_ORDER_UUID.test(uuid) || !['accepted', 'rejected'].includes(d.status)) continue;
+    try {
+      await db.query(
+        `UPDATE customer_order_inbox SET status = ?, local_order_id = ?, reject_reason = ?, accepted_at = NOW()
+         WHERE order_uuid = ? AND vendor_id = ? AND status IN ('new', 'pending_acceptance')`,
+        [d.status, cleanPositiveInt(d.local_order_id), d.reject_reason ? String(d.reject_reason).slice(0, 200) : null, uuid, vendorId]
+      );
+      updated.push(uuid); // also when already decided: the POS may stop retrying
+    } catch (e) { /* retried by the POS */ }
+  }
+  res.json({ success: true, updated });
+});
+
 // ── POST /api/sync/gateway (HTTPS Sync Gateway for packaged POS clients) ──────
 app.post('/api/sync/gateway', async (req, res) => {
   const authHeader = req.headers['authorization'];
