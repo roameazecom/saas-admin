@@ -146,8 +146,8 @@ async function getTableColumnInfo(db, tableName) {
 const SYNC_GATEWAY_TABLES = {
   // ── Billing / operational tables (have `synced` column on POS side) ─────────
   orders: {
-    columns: ['id', 'sync_uuid', 'table_id', 'status', 'subtotal', 'tax_amount', 'total_amount', 'created_at', 'payment_type', 'customer_name', 'customer_phone', 'user_id', 'order_type', 'discount_amount', 'vendor_id', 'restaurant_id', 'location_id', 'notes'],
-    updateColumns: ['sync_uuid', 'status', 'subtotal', 'tax_amount', 'total_amount', 'payment_type', 'customer_name', 'customer_phone', 'user_id', 'order_type', 'discount_amount', 'restaurant_id', 'location_id', 'notes']
+    columns: ['id', 'sync_uuid', 'table_id', 'status', 'subtotal', 'tax_amount', 'total_amount', 'created_at', 'payment_type', 'customer_name', 'customer_phone', 'user_id', 'order_type', 'discount_amount', 'vendor_id', 'restaurant_id', 'location_id', 'notes', 'order_source', 'platform_order_id', 'platform_commission_pct'],
+    updateColumns: ['sync_uuid', 'status', 'subtotal', 'tax_amount', 'total_amount', 'payment_type', 'customer_name', 'customer_phone', 'user_id', 'order_type', 'discount_amount', 'restaurant_id', 'location_id', 'notes', 'order_source', 'platform_order_id', 'platform_commission_pct']
   },
   order_items: {
     columns: ['id', 'sync_uuid', 'order_id', 'order_sync_uuid', 'menu_item_id', 'kot_id', 'quantity', 'price', 'status', 'discount_amount', 'notes'],
@@ -204,8 +204,8 @@ const SYNC_GATEWAY_TABLES = {
     updateColumns: ['name', 'address', 'phone', 'city', 'state', 'pincode', 'is_active']
   },
   restaurant_details: {
-    columns: ['id', 'vendor_id', 'restaurant_id', 'location_id', 'name', 'brand_name', 'address', 'phone', 'email', 'gst', 'gst_number', 'fssai_number', 'tax_enabled', 'tax_percent', 'tax_name', 'tax_mode', 'brand_logo_url', 'daily_pin'],
-    updateColumns: ['name', 'brand_name', 'address', 'phone', 'email', 'gst', 'gst_number', 'fssai_number', 'tax_enabled', 'tax_percent', 'tax_name', 'tax_mode', 'brand_logo_url']
+    columns: ['id', 'vendor_id', 'restaurant_id', 'location_id', 'name', 'brand_name', 'address', 'phone', 'email', 'gst', 'gst_number', 'fssai_number', 'tax_enabled', 'tax_percent', 'tax_name', 'tax_mode', 'brand_logo_url', 'daily_pin', 'swiggy_commission_pct', 'zomato_commission_pct'],
+    updateColumns: ['name', 'brand_name', 'address', 'phone', 'email', 'gst', 'gst_number', 'fssai_number', 'tax_enabled', 'tax_percent', 'tax_name', 'tax_mode', 'brand_logo_url', 'swiggy_commission_pct', 'zomato_commission_pct']
   },
   restaurant_areas: {
     columns: ['id', 'vendor_id', 'restaurant_id', 'location_id', 'name', 'is_active'],
