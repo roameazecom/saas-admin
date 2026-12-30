@@ -204,8 +204,8 @@ const SYNC_GATEWAY_TABLES = {
     updateColumns: ['name', 'address', 'phone', 'city', 'state', 'pincode', 'is_active']
   },
   restaurant_details: {
-    columns: ['id', 'vendor_id', 'restaurant_id', 'location_id', 'name', 'brand_name', 'address', 'phone', 'email', 'gst', 'gst_number', 'fssai_number', 'tax_enabled', 'tax_percent', 'tax_name', 'tax_mode', 'brand_logo_url', 'daily_pin', 'swiggy_commission_pct', 'zomato_commission_pct'],
-    updateColumns: ['name', 'brand_name', 'address', 'phone', 'email', 'gst', 'gst_number', 'fssai_number', 'tax_enabled', 'tax_percent', 'tax_name', 'tax_mode', 'brand_logo_url', 'swiggy_commission_pct', 'zomato_commission_pct']
+    columns: ['id', 'vendor_id', 'restaurant_id', 'location_id', 'name', 'brand_name', 'address', 'phone', 'email', 'gst', 'gst_number', 'fssai_number', 'tax_enabled', 'tax_percent', 'tax_name', 'tax_mode', 'brand_logo_url', 'daily_pin', 'swiggy_commission_pct', 'zomato_commission_pct', 'wifi_name', 'wifi_password'],
+    updateColumns: ['name', 'brand_name', 'address', 'phone', 'email', 'gst', 'gst_number', 'fssai_number', 'tax_enabled', 'tax_percent', 'tax_name', 'tax_mode', 'brand_logo_url', 'swiggy_commission_pct', 'zomato_commission_pct', 'wifi_name', 'wifi_password']
   },
   restaurant_areas: {
     columns: ['id', 'vendor_id', 'restaurant_id', 'location_id', 'name', 'is_active'],
@@ -978,6 +978,54 @@ app.post('/api/sync/qr/decisions', async (req, res) => {
     } catch (e) { /* retried by the POS */ }
   }
   res.json({ success: true, updated });
+});
+
+// ── Customer calls and ratings from the table QR, for packaged POS clients ─────
+// Same rules as backend/services/serviceBridge.js poll(): keep in step.
+//   POST /api/sync/service/inbox   open calls (last 45 min) and ratings the POS has not stored yet
+//   POST /api/sync/service/status  { statuses: [{ request_uuid, status }], feedback: [uuid] }
+app.post('/api/sync/service/inbox', async (req, res) => {
+  const claims = qrGatewayClaims(req, res); if (!claims) return;
+  const vendorId = Number(claims.vendorId);
+  const locationId = cleanPositiveInt(req.body && req.body.location_id);
+  try {
+    const db = getDb();
+    const [requests] = await db.query(
+      `SELECT request_uuid, table_id, table_label, kind, note, status FROM customer_service_requests
+       WHERE vendor_id = ? AND (location_id = ? OR location_id IS NULL) AND status IN ('new', 'received') AND created_at >= (NOW() - INTERVAL 45 MINUTE)
+       ORDER BY id ASC LIMIT 100`, [vendorId, locationId]);
+    const [feedback] = await db.query(
+      `SELECT feedback_uuid, order_uuid, table_id, table_label, dishes_json, clean_score, service_score, reasons_json, comment FROM customer_feedback
+       WHERE vendor_id = ? AND (location_id = ? OR location_id IS NULL) AND status = 'new' ORDER BY id ASC LIMIT 50`, [vendorId, locationId]);
+    const fresh = requests.filter((r) => r.status === 'new').map((r) => r.request_uuid);
+    if (fresh.length) {
+      await db.query(`UPDATE customer_service_requests SET status = 'received' WHERE vendor_id = ? AND status = 'new' AND request_uuid IN (${fresh.map(() => '?').join(', ')})`, [vendorId, ...fresh]);
+    }
+    res.json({ success: true, requests, feedback });
+  } catch (e) {
+    if (/doesn't exist/i.test(e.message)) return res.json({ success: true, requests: [], feedback: [] });
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
+app.post('/api/sync/service/status', async (req, res) => {
+  const claims = qrGatewayClaims(req, res); if (!claims) return;
+  const vendorId = Number(claims.vendorId);
+  const list = (v) => (Array.isArray(v) ? v.slice(0, 100) : []);
+  try {
+    const db = getDb();
+    for (const s of list(req.body && req.body.statuses)) {
+      if (!s || !QR_ORDER_UUID.test(String(s.request_uuid)) || !['taken', 'done'].includes(s.status)) continue;
+      await db.query('UPDATE customer_service_requests SET status = ? WHERE request_uuid = ? AND vendor_id = ?', [s.status, String(s.request_uuid).toLowerCase(), vendorId]);
+    }
+    for (const u of list(req.body && req.body.feedback)) {
+      if (!QR_ORDER_UUID.test(String(u))) continue;
+      await db.query("UPDATE customer_feedback SET status = 'received' WHERE feedback_uuid = ? AND vendor_id = ?", [String(u).toLowerCase(), vendorId]);
+    }
+    res.json({ success: true });
+  } catch (e) {
+    res.status(500).json({ success: false, error: e.message });
+  }
 });
 
 // ── POST /api/sync/gateway (HTTPS Sync Gateway for packaged POS clients) ──────
