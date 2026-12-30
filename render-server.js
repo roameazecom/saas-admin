@@ -170,11 +170,11 @@ const SYNC_GATEWAY_TABLES = {
     updateColumns: ['closed_at', 'expected_cash', 'closing_cash', 'total_upi_sales', 'total_card_sales', 'total_expenses', 'status', 'notes', 'settled_by_name', 'synced']
   },
   attendance: {
-    columns: ['id', 'user_id', 'punch_in', 'punch_out', 'vendor_id'],
+    columns: ['id', 'user_id', 'punch_in', 'punch_out', 'vendor_id', 'location_id'],
     updateColumns: ['user_id', 'punch_in', 'punch_out']
   },
   expenses: {
-    columns: ['id', 'title', 'category', 'vendor_name', 'amount', 'payment_mode', 'paid_by', 'date', 'comment', 'created_at', 'vendor_id'],
+    columns: ['id', 'title', 'category', 'vendor_name', 'amount', 'payment_mode', 'paid_by', 'date', 'comment', 'created_at', 'vendor_id', 'restaurant_id', 'location_id'],
     updateColumns: ['title', 'category', 'vendor_name', 'amount', 'payment_mode', 'paid_by', 'date', 'comment']
   },
   daily_activity_logs: {
@@ -190,10 +190,27 @@ const SYNC_GATEWAY_TABLES = {
     updateColumns: ['staff_name', 'total_advance_given', 'amount_recovered']
   },
 
+  leaves: {
+    columns: ['id', 'vendor_id', 'staff_id', 'user_id', 'start_date', 'end_date', 'reason', 'status', 'created_at'],
+    updateColumns: ['reason', 'status']
+  },
+  vehicle_trips: {
+    columns: ['id', 'vendor_id', 'vehicle_id', 'purpose', 'date', 'start_reading', 'end_reading', 'fuel_added_litres', 'fuel_amount', 'driver_name', 'notes', 'created_at'],
+    updateColumns: ['purpose', 'date', 'start_reading', 'end_reading', 'fuel_added_litres', 'fuel_amount', 'driver_name', 'notes']
+  },
+
   // ── Master / config tables (no `synced` column — upserted idempotently) ─────
+  staff: {
+    columns: ['id', 'vendor_id', 'location_id', 'name', 'role', 'designation', 'monthly_salary', 'salary', 'join_date', 'phone_number', 'phone', 'is_management', 'notes', 'user_id'],
+    updateColumns: ['name', 'role', 'designation', 'monthly_salary', 'salary', 'join_date', 'phone_number', 'phone', 'is_management', 'notes', 'user_id']
+  },
+  vehicles: {
+    columns: ['id', 'vendor_id', 'vehicle_number', 'vehicle_type', 'fuel_type', 'average_kml', 'notes', 'created_at'],
+    updateColumns: ['vehicle_number', 'vehicle_type', 'fuel_type', 'average_kml', 'notes']
+  },
   users: {
-    columns: ['id', 'vendor_id', 'restaurant_id', 'location_id', 'name', 'email', 'role', 'pin_hash', 'is_active', 'created_at'],
-    updateColumns: ['name', 'email', 'role', 'is_active']
+    columns: ['id', 'vendor_id', 'restaurant_id', 'location_id', 'name', 'email', 'phone', 'role', 'password_hash', 'is_active', 'created_at'],
+    updateColumns: ['name', 'email', 'phone', 'role', 'is_active'] // never password_hash: it is set online only
   },
   roles: {
     columns: ['id', 'vendor_id', 'restaurant_id', 'location_id', 'name', 'permissions', 'created_at'],
@@ -265,37 +282,88 @@ const REMAP_KEYS = {
   cancellations_log: ['order_id', 'item_name', 'created_at'],
   attendance: ['user_id', 'punch_in'],
   expenses: ['title', 'amount', 'created_at'],
-  pos_sessions: ['user_id', 'opened_at']
+  pos_sessions: ['user_id', 'opened_at'],
+  staff: ['name'],
+  leaves: ['user_id', 'start_date', 'end_date'],
+  vehicles: ['vehicle_number'],
+  vehicle_trips: ['vehicle_id', 'created_at']
 };
+// Records of something that happened: matched only by the keys above. A cloud row that merely has the same
+// number is a different record (numbers are given out again on both sides) and must not be overwritten.
+const EVENT_TABLES = new Set(['cancellations_log', 'attendance', 'pos_sessions', 'leaves', 'vehicle_trips']);
+// Columns the cloud requires but an older counter row may leave empty.
+const REQUIRED_DEFAULTS = {
+  cancellations_log: { item_name: 'Full order', quantity: 1, price: 0, cancelled_by_name: 'Staff', reason: 'Not specified' },
+  leaves: { reason: 'Not specified' }
+};
+
+// ── Staff logins from a counter ──
+// They are uploaded so the owner sees the staff list and whose attendance it is, never to log in online:
+//   • no password or PIN is uploaded; the cloud row gets a marker no login accepts, until an admin sets a password.
+//   • an email is unique across ALL restaurants in the cloud. When it is missing or already used, the row gets
+//     its own address, which also finds the same person again on the next upload.
+const NO_ONLINE_PASSWORD = '!no-online-login';
+const QR_SYSTEM_EMAIL = 'qr-orders@pos.local';
+const counterStaffEmail = (localId, locationId, vendorId) => `counter-u${localId}-l${locationId || 0}-v${vendorId}@staff.local`;
+async function placeCounterUser(db, values, rowId, vendorId, locationId, owner, ownerLocation, used) {
+  const alias = counterStaffEmail(rowId, locationId, vendorId);
+  const [known] = await db.query('SELECT id FROM users WHERE email = ? AND vendor_id = ? LIMIT 1', [alias, vendorId]);
+  let targetId = known && known[0] ? Number(known[0].id) : null;
+  if (!targetId && owner === vendorId && !used.has(rowId) && !(locationId && ownerLocation && ownerLocation !== locationId)) {
+    const [same] = await db.query('SELECT email FROM users WHERE id = ?', [rowId]);
+    const otherPerson = same && same[0] && /^counter-u\d+-l\d+-v\d+@staff\.local$/.test(String(same[0].email || '')); // alias of another login
+    if (!otherPerson) targetId = rowId;
+  }
+  const insertWithId = owner === undefined && !used.has(rowId);
+  const email = String(values.email || '').trim();
+  let useOwn = Boolean(email) && (targetId === rowId || (!targetId && insertWithId));
+  if (useOwn) {
+    const [taken] = await db.query('SELECT id FROM users WHERE email = ? LIMIT 1', [email]);
+    if (taken && taken[0] && Number(taken[0].id) !== targetId) useOwn = false;
+  }
+  values.email = useOwn ? email : alias;
+  values.password_hash = NO_ONLINE_PASSWORD;
+  return { targetId, insertWithId };
+}
 const ORDER_CHILD_TABLES = new Set(['order_items', 'checkout_settlements', 'cancellations_log']);
-const USER_REF = { orders: 'user_id', attendance: 'user_id', pos_sessions: 'user_id', checkout_settlements: 'created_by_user_id', cancellations_log: 'cancelled_by' };
+const USER_REF = { staff: 'user_id', leaves: 'user_id', orders: 'user_id', attendance: 'user_id', pos_sessions: 'user_id', checkout_settlements: 'created_by_user_id', cancellations_log: 'cancelled_by' };
 
 async function rowOwners(db, tableName, ids, available) {
   const owners = new Map();
+  owners.locations = new Map(); // id → outlet, where the cloud table stores it
   if (!ids.length) return owners;
   const marks = ids.map(() => '?').join(',');
   let rows;
   if (available.has('vendor_id')) {
-    [rows] = await db.query(`SELECT id, vendor_id FROM ${tableName} WHERE id IN (${marks})`, ids);
+    [rows] = await db.query(`SELECT id, vendor_id${available.has('location_id') ? ', location_id' : ''} FROM ${tableName} WHERE id IN (${marks})`, ids);
   } else if (available.has('order_id')) {
     [rows] = await db.query(`SELECT t.id, o.vendor_id FROM ${tableName} t LEFT JOIN orders o ON o.id = t.order_id WHERE t.id IN (${marks})`, ids);
   } else {
     [rows] = await db.query(`SELECT id FROM ${tableName} WHERE id IN (${marks})`, ids);
   }
-  for (const r of rows) owners.set(Number(r.id), r.vendor_id == null ? null : Number(r.vendor_id));
+  for (const r of rows) {
+    owners.set(Number(r.id), r.vendor_id == null ? null : Number(r.vendor_id));
+    if (r.location_id != null) owners.locations.set(Number(r.id), Number(r.location_id));
+  }
   return owners;
 }
 
-async function findByRemapKey(db, tableName, keyCols, values, vendorId, available) {
+// used: cloud rows already matched in this upload. Two items cancelled in the same second look the same,
+// so each counter row must take a different cloud row. The same id is preferred when there are several.
+async function findByRemapKey(db, tableName, keyCols, values, vendorId, available, { rowId = 0, locationId = null, used = null } = {}) {
   if (!keyCols.every((k) => available.has(k) && values[k] !== null && values[k] !== undefined && values[k] !== '')) return null;
   const where = keyCols.map((k) => `t.${k} = ?`);
   const params = keyCols.map((k) => values[k]);
   let sql;
-  if (available.has('vendor_id')) sql = `SELECT t.id FROM ${tableName} t WHERE ${where.join(' AND ')} AND t.vendor_id = ? LIMIT 1`;
-  else if (available.has('order_id')) sql = `SELECT t.id FROM ${tableName} t JOIN orders o ON o.id = t.order_id WHERE ${where.join(' AND ')} AND o.vendor_id = ? LIMIT 1`;
+  if (available.has('vendor_id')) sql = `SELECT t.id FROM ${tableName} t WHERE ${where.join(' AND ')} AND t.vendor_id = ?`;
+  else if (available.has('order_id')) sql = `SELECT t.id FROM ${tableName} t JOIN orders o ON o.id = t.order_id WHERE ${where.join(' AND ')} AND o.vendor_id = ?`;
   else return null;
-  const [rows] = await db.query(sql, [...params, vendorId]);
-  return rows && rows[0] ? Number(rows[0].id) : null;
+  params.push(vendorId);
+  if (available.has('location_id') && locationId) { sql += ' AND (t.location_id = ? OR t.location_id IS NULL)'; params.push(locationId); }
+  const [rows] = await db.query(`${sql} ORDER BY t.id LIMIT 200`, params);
+  const free = (rows || []).map((r) => Number(r.id)).filter((id) => !(used && used.has(id)));
+  if (!free.length) return null;
+  return free.includes(rowId) ? rowId : free[0];
 }
 
 async function belongsToVendor(db, table, id, vendorId, cache) {
@@ -333,6 +401,8 @@ async function upsertGatewayRows(db, tableName, rows, claims, scope, context = {
   const idMap = (context.idMap[tableName] = context.idMap[tableName] || new Map());
   const refCache = (context.refCache = context.refCache || new Map());
   const remapKeys = REMAP_KEYS[tableName] || null;
+  const defaults = REQUIRED_DEFAULTS[tableName] || null;
+  const used = new Set();
 
   let count = 0;
   let scopeMismatchCount = 0;
@@ -362,11 +432,15 @@ async function upsertGatewayRows(db, tableName, rows, claims, scope, context = {
       if (cleanPositiveInt(row.location_id) !== scopeLocationId) { scopeMismatchCount++; continue; }
     }
 
+    // The counter's own technical login for QR orders is not a person.
+    if (tableName === 'users' && String(row.email || '').toLowerCase() === QR_SYSTEM_EMAIL) continue;
+
     if ((tableName === 'order_items' || tableName === 'checkout_settlements') && context.orderIds && !context.orderIds.has(cleanPositiveInt(row.order_id))) continue;
 
     try {
       const values = {};
       for (const field of insertColumns) values[field] = gatewayValueFor(field, row, claims, scope);
+      if (defaults) for (const f of Object.keys(defaults)) if (f in values && (values[f] === null || values[f] === '')) values[f] = defaults[f];
 
       // Bill references → the cloud id this bill got (possibly a new one), and it must be this restaurant's bill
       if (ORDER_CHILD_TABLES.has(tableName) && values.order_id != null) {
@@ -387,6 +461,11 @@ async function upsertGatewayRows(db, tableName, rows, claims, scope, context = {
         const uid = (context.idMap.users && context.idMap.users.get(cleanPositiveInt(values[userCol]))) || cleanPositiveInt(values[userCol]);
         values[userCol] = uid && (await belongsToVendor(db, 'users', uid, vendorId, refCache)) ? uid : null;
       }
+      if (tableName === 'vehicle_trips') {
+        const vid = (context.idMap.vehicles && context.idMap.vehicles.get(cleanPositiveInt(values.vehicle_id))) || cleanPositiveInt(values.vehicle_id);
+        if (!vid || !(await belongsToVendor(db, 'vehicles', vid, vendorId, refCache))) { conflictCount++; continue; }
+        values.vehicle_id = vid;
+      }
       if (tableName === 'orders' && available.has('table_id') && values.table_id != null) {
         const tid = cleanPositiveInt(values.table_id);
         values.table_id = tid && (await belongsToVendor(db, 'restaurant_tables', tid, vendorId, refCache)) ? tid : null;
@@ -395,13 +474,18 @@ async function upsertGatewayRows(db, tableName, rows, claims, scope, context = {
       // Where does this row live in the cloud?
       let targetId = null;      // existing cloud row of this restaurant to update
       let insertWithId = true;  // insert using the POS id
-      const remapped = remapKeys ? await findByRemapKey(db, tableName, remapKeys, values, vendorId, available) : null;
+      const remapped = remapKeys ? await findByRemapKey(db, tableName, remapKeys, values, vendorId, available, { rowId, locationId: scopeLocationId, used }) : null;
       const owner = owners.has(rowId) ? owners.get(rowId) : undefined;
-      if (remapped) {
+      const ownerLocation = owners.locations ? owners.locations.get(rowId) : undefined;
+      // Two outlets of one restaurant both count from 1: the other outlet's row is not ours either.
+      const otherOutlet = Boolean(remapKeys && scopeLocationId && ownerLocation && ownerLocation !== scopeLocationId);
+      if (tableName === 'users') {
+        ({ targetId, insertWithId } = await placeCounterUser(db, values, rowId, vendorId, scopeLocationId, owner, ownerLocation, used));
+      } else if (remapped) {
         targetId = remapped;
-      } else if (owner === undefined) {
+      } else if (owner === undefined && !used.has(rowId)) {
         targetId = null; insertWithId = true;                      // id is free
-      } else if (owner === vendorId) {
+      } else if (owner === vendorId && !otherOutlet && !used.has(rowId) && !EVENT_TABLES.has(tableName)) {
         targetId = rowId;                                           // our own row
       } else if (remapKeys && remapKeys.every((k) => values[k] !== null && values[k] !== undefined && values[k] !== '')) {
         targetId = null; insertWithId = false;                      // id belongs to someone else → new cloud row
@@ -429,6 +513,7 @@ async function upsertGatewayRows(db, tableName, rows, claims, scope, context = {
         cloudId = insertWithId ? rowId : Number(res.insertId);
         if (!insertWithId) remapCount++;
       }
+      used.add(cloudId);
       idMap.set(rowId, cloudId);
       if (cloudId !== rowId) refCache.set(`${tableName}:${cloudId}`, true);
       else refCache.set(`${tableName}:${rowId}`, true);
@@ -815,7 +900,7 @@ app.get('/api/vendors/:id/login-accounts', requireSaasAdminMiddleware, async (re
        ORDER BY FIELD(LOWER(role), 'owner', 'super_admin', 'admin', 'manager'), id`,
       [vendorId, ...LOGIN_ACCOUNT_ROLES]
     );
-    res.json(rows.map((u) => ({ id: u.id, name: u.name, email: u.email || null, phone: u.phone || null, role: u.role, has_password: !!(u.password_hash && String(u.password_hash).trim()) })));
+    res.json(rows.map((u) => ({ id: u.id, name: u.name, email: u.email || null, phone: u.phone || null, role: u.role, has_password: !!(u.password_hash && String(u.password_hash).trim() && u.password_hash !== NO_ONLINE_PASSWORD) })));
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -1053,7 +1138,7 @@ app.post('/api/sync/gateway', async (req, res) => {
 
   try {
     // Staff, outlets, tables and menu first (bills point at them), then bills, then everything that points at bills.
-    const MASTER_FIRST = ['users', 'roles', 'locations', 'restaurant_details', 'restaurant_areas', 'restaurant_tables', 'categories', 'menu_items', 'inventory_items', 'customers'];
+    const MASTER_FIRST = ['users', 'staff', 'vehicles', 'roles', 'locations', 'restaurant_details', 'restaurant_areas', 'restaurant_tables', 'categories', 'menu_items', 'inventory_items', 'customers'];
     const context = {};
     const record = (tableName, result) => {
       uploaded[tableName] = result.count;
@@ -1274,8 +1359,8 @@ app.post('/api/vendors/activate', async (req, res) => {
 
     try {
       const [users] = await db.query(
-        "SELECT id, name, email, role, pin, location_id, avatar_url FROM users WHERE vendor_id = ? AND (role = 'admin' OR role = 'super_admin' OR role = 'owner') ORDER BY id ASC LIMIT 1",
-        [vendorId]
+        "SELECT id, name, email, role, pin, location_id, avatar_url FROM users WHERE vendor_id = ? AND (role = 'admin' OR role = 'super_admin' OR role = 'owner') AND COALESCE(password_hash, '') != ? AND COALESCE(email, '') NOT LIKE 'counter-u%@staff.local' ORDER BY id ASC LIMIT 1",
+        [vendorId, NO_ONLINE_PASSWORD] // not a login uploaded by a counter: its PIN would be reset to 1234 here
       );
       if (users.length) {
         const u = users[0];
