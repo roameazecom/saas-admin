@@ -271,7 +271,10 @@ export default async function handler(req, res) {
         return Number.isInteger(n) && n > 0 ? n : null;
       };
 
-      let adminPin = '1234';
+      // Every setup gets its own fresh PIN, shown once in the setup wizard and saved only on that counter.
+      // Staff PINs are never stored online.
+      let adminPin;
+      do { adminPin = String(crypto.randomInt(1000, 10000)); } while (adminPin === '1234');
       let adminEmail = vendor.email || `admin.${String(vendorCode).toLowerCase().replace(/[^a-z0-9]/g, '')}@restaurant.local`;
       let locations = [];
       try {
@@ -328,19 +331,11 @@ export default async function handler(req, res) {
 
       try {
         const [users] = await db.query(
-          "SELECT id, name, email, role, pin, location_id, avatar_url FROM users WHERE vendor_id = ? AND (role = 'admin' OR role = 'super_admin' OR role = 'owner') ORDER BY id ASC LIMIT 1",
+          "SELECT id, name, email, role, location_id, avatar_url FROM users WHERE vendor_id = ? AND (role = 'admin' OR role = 'super_admin' OR role = 'owner') ORDER BY id ASC LIMIT 1",
           [vendorId]
         );
         if (users.length) {
           const u = users[0];
-          if (u.pin && String(u.pin).trim()) {
-            adminPin = String(u.pin).trim();
-          } else {
-            adminPin = '1234';
-            try {
-              await db.query("UPDATE users SET pin = '1234' WHERE id = ?", [u.id]);
-            } catch (e) {}
-          }
           if (u.email) adminEmail = u.email;
           adminUser = {
             id: u.id,
@@ -353,12 +348,11 @@ export default async function handler(req, res) {
             pin_configured: Boolean(adminPin)
           };
         } else {
-          adminPin = '1234';
           try {
             const tempAdminPassword = crypto.randomBytes(16).toString('hex');
             const securePasswordHash = hashPassword(tempAdminPassword);
             const [ins] = await db.query(
-              "INSERT INTO users (vendor_id, name, email, password_hash, role, pin, location_id) VALUES (?, ?, ?, ?, 'admin', '1234', ?)",
+              "INSERT INTO users (vendor_id, name, email, password_hash, role, pin, location_id) VALUES (?, ?, ?, ?, 'admin', NULL, ?)",
               [vendorId, vendor.business_name, adminEmail, securePasswordHash, defaultLocationId]
             );
             adminUser.id = ins.insertId;
@@ -630,7 +624,7 @@ export default async function handler(req, res) {
           email: email || `admin@${slug}.in`,
           password_hash: hashPassword(initialPassword),
           role: 'admin',
-          pin: '1234',
+          pin: null, // PINs live only on the counter
           is_active: 1,
           location_id: locationId || null
         };
