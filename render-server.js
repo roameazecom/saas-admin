@@ -522,7 +522,8 @@ async function upsertGatewayRows(db, tableName, rows, claims, scope, context = {
 
       let cloudId;
       if (targetId) {
-        const setCols = updateColumns.filter((f) => f in values || available.has(f));
+        const held = tableName === 'users' && context.heldRoles && context.heldRoles.has(Number(targetId)); // changed in SaaS Admin, not yet at the counter
+        const setCols = updateColumns.filter((f) => (f in values || available.has(f)) && !(held && f === 'role'));
         if (setCols.length) {
           await db.query(
             `UPDATE ${tableName} SET ${setCols.map((f) => `${f} = ?`).join(', ')} WHERE id = ?`,
@@ -923,23 +924,85 @@ app.get('/api/sync/gateway/restore', async (req, res) => {
 
 
 // ── Restaurant login accounts (owner / admin / manager) ─────────────────────────
-// Used for the online owner dashboard (apn.happypiecafe.in/owner) and the counter. SaaS admins can
-// see who can log in and set a new password when the owner forgot it. The password is typed by the
+// Everyone who can sign in, with their role. SaaS admins can change a role (see staff_role_changes) and set
+// the online password of an owner. The password is typed by the
 // SaaS admin, stored only as a bcrypt hash, never logged; the person's online sessions end and any
 // login lockout is cleared.
 const LOGIN_ACCOUNT_ROLES = ['admin', 'owner', 'super_admin', 'manager'];
+const OWNER_LEVEL_ROLES = ['admin', 'owner', 'super_admin'];
+const STAFF_ROLES = ['owner', 'admin', 'manager', 'cashier', 'waiter', 'kitchen', 'chef', 'helper_chef', 'dishwasher', 'cleaner', 'gardener', 'maintenance', 'staff'];
+
+// ── Role changes ── The counter uploads its staff every minute and would undo a role changed only here. So a
+// change waits in this table: until the counter confirms it, its uploads leave that role alone, and each reply
+// to an upload carries the changes for that counter (backend/services/roleChanges.js applies them).
+let roleTable = null;
+function ensureRoleChanges(db) {
+  if (!roleTable) roleTable = db.query(`CREATE TABLE IF NOT EXISTS staff_role_changes (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    vendor_id INT NOT NULL,
+    user_id INT NOT NULL,
+    old_role VARCHAR(50) NULL,
+    new_role VARCHAR(50) NOT NULL,
+    status VARCHAR(20) NOT NULL DEFAULT 'waiting',
+    reason VARCHAR(40) NULL,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    decided_at DATETIME NULL,
+    INDEX idx_staff_role_changes (vendor_id, status)
+  )`).catch((e) => { roleTable = null; throw e; });
+  return roleTable;
+}
+async function saveRoleResults(db, vendorId, results) {
+  for (const r of Array.isArray(results) ? results.slice(0, 100) : []) {
+    const id = cleanPositiveInt(r && r.id);
+    if (!id) continue;
+    await db.query("UPDATE staff_role_changes SET status = ?, reason = ?, decided_at = NOW() WHERE id = ? AND vendor_id = ? AND status = 'waiting'",
+      [r.ok ? 'applied' : 'refused', r.ok ? null : String(r.reason || '').replace(/[^A-Z_]/g, '').slice(0, 40), id, vendorId]);
+  }
+}
+const waitingRoleChanges = async (db, vendorId) => (await db.query("SELECT id, user_id, new_role FROM staff_role_changes WHERE vendor_id = ? AND status = 'waiting' ORDER BY id", [vendorId]))[0] || [];
 app.get('/api/vendors/:id/login-accounts', requireSaasAdminMiddleware, async (req, res) => {
   try {
     const vendorId = cleanPositiveInt(req.params.id);
     if (!vendorId) return res.status(400).json({ error: 'Invalid restaurant' });
     const [rows] = await getDb().query(
-      `SELECT id, name, email, phone, role, password_hash FROM users
-       WHERE vendor_id = ? AND LOWER(role) IN (${LOGIN_ACCOUNT_ROLES.map(() => '?').join(', ')})
-         AND COALESCE(email, '') != 'qr-orders@pos.local'
-       ORDER BY FIELD(LOWER(role), 'owner', 'super_admin', 'admin', 'manager'), id`,
-      [vendorId, ...LOGIN_ACCOUNT_ROLES]
+      `SELECT id, name, email, phone, role, password_hash, location_id FROM users
+       WHERE vendor_id = ? AND COALESCE(email, '') != 'qr-orders@pos.local' ORDER BY id LIMIT 500`,
+      [vendorId]
     );
-    res.json(rows.map((u) => ({ id: u.id, name: u.name, email: u.email || null, phone: u.phone || null, role: u.role, has_password: !!(u.password_hash && String(u.password_hash).trim() && u.password_hash !== NO_ONLINE_PASSWORD) })));
+    await ensureRoleChanges(getDb());
+    const [changes] = await getDb().query('SELECT user_id, new_role, status, reason FROM staff_role_changes WHERE vendor_id = ? ORDER BY id', [vendorId]);
+    const last = new Map(changes.map((c) => [Number(c.user_id), c]));
+    const rank = (u) => { const i = ['owner', 'super_admin', 'admin', 'manager'].indexOf(String(u.role || '').toLowerCase()); return i < 0 ? 9 : i; };
+    rows.sort((a, b) => rank(a) - rank(b) || a.id - b.id);
+    const shown = (email) => (/@staff\.local$/i.test(String(email || '')) ? null : email || null); // our own stand-in address
+    res.json(rows.map((u) => ({ id: u.id, name: u.name, email: shown(u.email), phone: u.phone || null, role: u.role, role_change: last.has(Number(u.id)) ? { role: last.get(Number(u.id)).new_role, status: last.get(Number(u.id)).status, reason: last.get(Number(u.id)).reason } : null, can_sign_in_online: OWNER_LEVEL_ROLES.includes(String(u.role || '').toLowerCase()), has_password: !!(u.password_hash && String(u.password_hash).trim() && u.password_hash !== NO_ONLINE_PASSWORD) })));
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/vendors/:id/login-accounts/:userId/role', requireSaasAdminMiddleware, async (req, res) => {
+  try {
+    const vendorId = cleanPositiveInt(req.params.id);
+    const userId = cleanPositiveInt(req.params.userId);
+    const role = String((req.body && req.body.role) || '').trim().toLowerCase();
+    if (!vendorId || !userId) return res.status(400).json({ error: 'Invalid restaurant or user' });
+    if (!STAFF_ROLES.includes(role)) return res.status(400).json({ error: 'Choose a role from the list.' });
+    const db = getDb();
+    const [users] = await db.query("SELECT id, name, role FROM users WHERE id = ? AND vendor_id = ? AND COALESCE(email, '') != 'qr-orders@pos.local' LIMIT 1", [userId, vendorId]);
+    const user = users && users[0];
+    if (!user) return res.status(404).json({ error: 'This person was not found in this restaurant.' });
+    const old = String(user.role || '').toLowerCase();
+    if (old === role) return res.status(400).json({ error: `${user.name} already has this role.` });
+    if (OWNER_LEVEL_ROLES.includes(old) && !OWNER_LEVEL_ROLES.includes(role)) {
+      const [others] = await db.query(`SELECT id FROM users WHERE vendor_id = ? AND id != ? AND LOWER(role) IN (${OWNER_LEVEL_ROLES.map(() => '?').join(', ')}) LIMIT 1`, [vendorId, userId, ...OWNER_LEVEL_ROLES]);
+      if (!others.length) return res.status(400).json({ error: `${user.name} is the only owner or admin here. Make someone else owner or admin first.` });
+    }
+    await ensureRoleChanges(db);
+    await db.query("UPDATE staff_role_changes SET status = 'replaced', decided_at = NOW() WHERE vendor_id = ? AND user_id = ? AND status = 'waiting'", [vendorId, userId]);
+    await db.query('INSERT INTO staff_role_changes (vendor_id, user_id, old_role, new_role) VALUES (?, ?, ?, ?)', [vendorId, userId, user.role || null, role]);
+    await db.query('UPDATE users SET role = ? WHERE id = ? AND vendor_id = ?', [role, userId, vendorId]);
+    await db.query('UPDATE cloud_sessions SET revoked_at = NOW() WHERE user_id = ? AND vendor_id = ? AND revoked_at IS NULL', [userId, vendorId]).catch(() => {});
+    await audit('STAFF_ROLE_CHANGED', `Vendor #${vendorId}: ${user.name} (#${userId}) ${old || 'no role'} -> ${role}`);
+    res.json({ success: true });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -962,13 +1025,9 @@ app.post('/api/vendors/:id/login-accounts/:userId/password', requireSaasAdminMid
     await db.query('UPDATE users SET password_hash = ? WHERE id = ? AND vendor_id = ?', [hashPassword(password), userId, vendorId]);
     // End this person's online sessions and clear lockouts for their email/phone.
     await db.query('UPDATE cloud_sessions SET revoked_at = NOW() WHERE user_id = ? AND vendor_id = ? AND revoked_at IS NULL', [userId, vendorId]).catch(() => {});
-    const [v] = await db.query('SELECT vendor_code FROM vendors WHERE id = ? LIMIT 1', [vendorId]);
-    const code = v && v[0] && v[0].vendor_code ? String(v[0].vendor_code).toLowerCase() : null;
-    if (code) {
-      for (const ident of [user.email, user.phone].filter(Boolean)) {
-        await db.query('DELETE FROM cloud_login_lockouts WHERE lock_key = ?', [`acct:${code}:${String(ident).trim().toLowerCase()}`]).catch(() => {});
-      }
-    }
+    // Same keys as backend/routes/cloud-auth.js: the email, or the last 10 digits of the phone.
+    const keys = [user.email && String(user.email).trim().toLowerCase(), user.phone && String(user.phone).replace(/\D/g, '').slice(-10)].filter(Boolean);
+    for (const key of keys) await db.query('DELETE FROM cloud_login_lockouts WHERE lock_key = ?', [`acct:${key}`]).catch(() => {});
     await audit('LOGIN_PASSWORD_RESET', 'Vendor #' + vendorId + ': password set for user #' + userId + ' (' + (user.email || user.phone || user.name) + ')');
     res.json({ success: true, user: { id: user.id, name: user.name, email: user.email || null, phone: user.phone || null } });
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -1290,6 +1349,13 @@ app.post('/api/sync/gateway', async (req, res) => {
     // Staff, outlets, tables and menu first (bills point at them), then bills, then everything that points at bills.
     const MASTER_FIRST = ['users', 'staff', 'vehicles', 'roles', 'locations', 'restaurant_details', 'restaurant_areas', 'restaurant_tables', 'categories', 'menu_items', 'inventory_items', 'customers'];
     const context = {};
+    let roleChanges = [];
+    try {
+      await ensureRoleChanges(db);
+      await saveRoleResults(db, Number(claims.vendorId), req.body && req.body.role_results);
+      roleChanges = await waitingRoleChanges(db, Number(claims.vendorId));
+      context.heldRoles = new Set(roleChanges.map((c) => Number(c.user_id)));
+    } catch (e) { warnings.role_changes = e.message; }
     const record = (tableName, result) => {
       uploaded[tableName] = result.count;
       accepted[tableName] = result.ids;
@@ -1310,8 +1376,11 @@ app.post('/api/sync/gateway', async (req, res) => {
 
     await dropRemovedItems(db, claims.vendorId, incomingTables, accepted).catch((e) => { warnings.order_items_removed = e.message; });
 
+    // Only for people this counter just sent, under the number they have there.
+    const localIds = new Map([...((context.idMap && context.idMap.users) || [])].map(([local, cloud]) => [Number(cloud), Number(local)]));
     return res.json({
       success: true,
+      role_changes: roleChanges.filter((c) => localIds.has(Number(c.user_id))).map((c) => ({ id: Number(c.id), user_id: localIds.get(Number(c.user_id)), role: c.new_role })),
       vendorId: claims.vendorId,
       uploaded,
       accepted,
