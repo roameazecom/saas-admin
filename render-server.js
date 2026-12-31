@@ -1076,12 +1076,46 @@ app.post('/api/sync/qr/inbox', async (req, res) => {
         [vendorId, ...fresh]
       );
     }
+    await markCounterSeen(db, vendorId, locationId);
     res.json({ success: true, orders: rows });
   } catch (e) {
     if (/doesn't exist/i.test(e.message)) return res.json({ success: true, orders: [] });
     res.status(500).json({ success: false, error: e.message });
   }
 });
+
+// Kitchen stage and bill total of accepted phone orders: { orders: [{ order_uuid, progress, bill_no, bill_total }] }
+const QR_PROGRESS = ['accepted', 'cooking', 'ready', 'served', 'paid', 'cancelled'];
+app.post('/api/sync/qr/progress', async (req, res) => {
+  const claims = qrGatewayClaims(req, res); if (!claims) return;
+  const vendorId = Number(claims.vendorId);
+  const orders = Array.isArray(req.body && req.body.orders) ? req.body.orders.slice(0, 100) : [];
+  const db = getDb();
+  const updated = [];
+  for (const o of orders) {
+    const uuid = String((o && o.order_uuid) || '').toLowerCase();
+    const total = Number(o && o.bill_total);
+    if (!QR_ORDER_UUID.test(uuid) || !QR_PROGRESS.includes(o.progress) || !Number.isFinite(total) || total < 0) continue;
+    try {
+      await db.query('UPDATE customer_order_inbox SET progress = ?, bill_no = ?, bill_total = ? WHERE order_uuid = ? AND vendor_id = ?',
+        [o.progress, cleanPositiveInt(o.bill_no), Math.round(total * 100) / 100, uuid, vendorId]);
+      updated.push(uuid);
+    } catch (e) { /* retried by the POS */ }
+  }
+  res.json({ success: true, updated });
+});
+
+// Which counters are collecting phone orders right now. Guests cannot order while theirs is off.
+const counterSeen = new Map();
+async function markCounterSeen(db, vendorId, locationId) {
+  const key = `${vendorId}:${locationId || 0}`;
+  if (Date.now() - (counterSeen.get(key) || 0) < 30000) return;
+  counterSeen.set(key, Date.now());
+  try {
+    const [r] = await db.query('UPDATE customer_counter_presence SET seen_at = UTC_TIMESTAMP() WHERE vendor_id = ? AND location_id = ?', [vendorId, locationId || 0]);
+    if (!r || !r.affectedRows) await db.query('INSERT INTO customer_counter_presence (vendor_id, location_id, seen_at) VALUES (?, ?, UTC_TIMESTAMP())', [vendorId, locationId || 0]);
+  } catch (e) { counterSeen.delete(key); }
+}
 
 app.post('/api/sync/qr/decisions', async (req, res) => {
   const claims = qrGatewayClaims(req, res); if (!claims) return;
