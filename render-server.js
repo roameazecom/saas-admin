@@ -221,8 +221,8 @@ const SYNC_GATEWAY_TABLES = {
     updateColumns: ['name', 'address', 'phone', 'city', 'state', 'pincode', 'is_active']
   },
   restaurant_details: {
-    columns: ['id', 'vendor_id', 'restaurant_id', 'location_id', 'name', 'brand_name', 'address', 'phone', 'email', 'gst', 'gst_number', 'fssai_number', 'tax_enabled', 'tax_percent', 'tax_name', 'tax_mode', 'brand_logo_url', 'daily_pin', 'swiggy_commission_pct', 'zomato_commission_pct', 'wifi_name', 'wifi_password'],
-    updateColumns: ['name', 'brand_name', 'address', 'phone', 'email', 'gst', 'gst_number', 'fssai_number', 'tax_enabled', 'tax_percent', 'tax_name', 'tax_mode', 'brand_logo_url', 'swiggy_commission_pct', 'zomato_commission_pct', 'wifi_name', 'wifi_password']
+    columns: ['id', 'vendor_id', 'restaurant_id', 'location_id', 'name', 'brand_name', 'address', 'phone', 'email', 'gst', 'gst_number', 'fssai_number', 'tax_enabled', 'tax_percent', 'tax_name', 'tax_mode', 'brand_logo_url', 'daily_pin', 'swiggy_commission_pct', 'zomato_commission_pct', 'wifi_name', 'wifi_password', 'counter_location_id'],
+    updateColumns: ['name', 'brand_name', 'address', 'phone', 'email', 'gst', 'gst_number', 'fssai_number', 'tax_enabled', 'tax_percent', 'tax_name', 'tax_mode', 'brand_logo_url', 'swiggy_commission_pct', 'zomato_commission_pct', 'wifi_name', 'wifi_password', 'counter_location_id']
   },
   restaurant_areas: {
     columns: ['id', 'vendor_id', 'restaurant_id', 'location_id', 'name', 'is_active'],
@@ -257,6 +257,7 @@ function cleanPositiveInt(value) {
 }
 
 function gatewayValueFor(field, row, claims, scope) {
+  if (field === 'counter_location_id') return cleanPositiveInt(scope && scope.location_id);
   if (field === 'vendor_id') return Number(claims.vendorId);
   if (field === 'restaurant_id') return cleanPositiveInt(row.restaurant_id) || cleanPositiveInt(scope.restaurant_id) || null;
   if (field === 'location_id') return cleanPositiveInt(row.location_id) || cleanPositiveInt(scope.location_id) || null;
@@ -1152,6 +1153,45 @@ app.post('/api/sync/service/status', async (req, res) => {
 });
 
 // ── POST /api/sync/gateway (HTTPS Sync Gateway for packaged POS clients) ──────
+// A counter hangs up when it hears nothing for 30 s, and a big upload takes longer: it was then sent again every
+// minute and never confirmed. So while the work goes on, a space is sent every few seconds (JSON allows leading
+// spaces, so every installed counter understands it). Quick answers are sent as before, with their real status.
+const KEEP_ALIVE_MS = Number(process.env.SYNC_KEEP_ALIVE_MS) || 10000;
+function keepCounterWaiting(res) {
+  const json = res.json.bind(res);
+  const timer = setInterval(() => {
+    if (res.writableEnded || res.destroyed) return clearInterval(timer);
+    if (!res.headersSent) {
+      res.status(200);
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store, no-transform');
+      res.setHeader('X-Accel-Buffering', 'no');
+    }
+    res.write(' ');
+  }, KEEP_ALIVE_MS);
+  res.on('close', () => clearInterval(timer));
+  // After the first space the status is already 200: a failure then has no "accepted", so nothing is marked as sent.
+  res.json = (body) => {
+    clearInterval(timer);
+    if (!res.headersSent) return json(body);
+    res.end(JSON.stringify(body));
+    return res;
+  };
+}
+// One upload per outlet at a time: two of the same would both miss each other's new rows and store them twice.
+const outletQueue = new Map();
+async function takeOutletTurn(key) {
+  const before = outletQueue.get(key) || Promise.resolve();
+  let release;
+  const mine = new Promise((resolve) => { release = resolve; });
+  const tail = before.then(() => mine);
+  outletQueue.set(key, tail);
+  let limit;
+  await Promise.race([before, new Promise((resolve) => { limit = setTimeout(resolve, 5 * 60 * 1000); })]); // never stuck behind a hung one
+  clearTimeout(limit);
+  return () => { release(); if (outletQueue.get(key) === tail) outletQueue.delete(key); };
+}
+
 app.post('/api/sync/gateway', async (req, res) => {
   const authHeader = req.headers['authorization'];
   if (!authHeader || !authHeader.toLowerCase().startsWith('bearer ')) {
@@ -1174,7 +1214,10 @@ app.post('/api/sync/gateway', async (req, res) => {
   const warnings = {};
   let totalAccepted = 0;
 
+  keepCounterWaiting(res);
+  const done = await takeOutletTurn(`${claims.vendorId}:${cleanPositiveInt(scope.location_id) || 0}`);
   try {
+    if (res.destroyed) return; // the counter gave up while waiting; it sends the same rows again
     // Staff, outlets, tables and menu first (bills point at them), then bills, then everything that points at bills.
     const MASTER_FIRST = ['users', 'staff', 'vehicles', 'roles', 'locations', 'restaurant_details', 'restaurant_areas', 'restaurant_tables', 'categories', 'menu_items', 'inventory_items', 'customers'];
     const context = {};
@@ -1214,6 +1257,8 @@ app.post('/api/sync/gateway', async (req, res) => {
       code: 'SYNC_GATEWAY_UPLOAD_FAILED',
       error: err.message
     });
+  } finally {
+    done();
   }
 });
 
