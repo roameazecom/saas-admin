@@ -1138,6 +1138,41 @@ app.post('/api/sync/qr/decisions', async (req, res) => {
   res.json({ success: true, updated });
 });
 
+// ── Jobs, cash counts and manager rounds for the online owner page ─────────────
+// Same rows as backend/services/opsCloud.js push(): keep in step. No photos, only text.
+//   POST /api/sync/ops  { location_id, records: [{ rec_key, type, team, status, created_at, data }] } → { saved: [rec_key] }
+const OPS_TYPES = ['job', 'cash', 'round'];
+const OPS_WORD = /^[a-z_]{1,20}$/;
+app.post('/api/sync/ops', async (req, res) => {
+  const claims = qrGatewayClaims(req, res); if (!claims) return;
+  const vendorId = Number(claims.vendorId);
+  const locationId = cleanPositiveInt(req.body && req.body.location_id);
+  const word = (v) => (v === null || v === undefined || OPS_WORD.test(String(v)));
+  const records = (Array.isArray(req.body && req.body.records) ? req.body.records.slice(0, 50) : []).filter((r) => r
+    && /^[A-Za-z0-9: _.-]{5,80}$/.test(String(r.rec_key)) && OPS_TYPES.includes(r.type) && word(r.team) && word(r.status)
+    && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(String(r.created_at)) && r.data && typeof r.data === 'object' && JSON.stringify(r.data).length <= 6000);
+  if (!records.length) return res.json({ success: true, saved: [] });
+  try {
+    const db = getDb();
+    const [own] = await db.query('SELECT id FROM locations WHERE id = ? AND vendor_id = ? LIMIT 1', [locationId, vendorId]);
+    if (!own.length) return res.status(403).json({ success: false, error: 'Unknown outlet.' });
+    const [known] = await db.query(`SELECT rec_key FROM ops_records WHERE vendor_id = ? AND rec_key IN (${records.map(() => '?').join(', ')})`, [vendorId, ...records.map((r) => r.rec_key)]);
+    const old = new Set(known.map((r) => r.rec_key));
+    const saved = [];
+    for (const r of records) {
+      const team = r.team || null; const status = r.status || null; const json = JSON.stringify(r.data);
+      if (old.has(r.rec_key)) await db.query('UPDATE ops_records SET team = ?, status = ?, data_json = ? WHERE vendor_id = ? AND rec_key = ?', [team, status, json, vendorId, r.rec_key]);
+      else await db.query('INSERT INTO ops_records (vendor_id, location_id, rec_key, type, team, status, created_at, data_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', [vendorId, locationId, r.rec_key, r.type, team, status, r.created_at, json]);
+      old.add(r.rec_key);
+      saved.push(r.rec_key);
+    }
+    res.json({ success: true, saved });
+  } catch (e) {
+    if (/doesn't exist/i.test(e.message)) return res.json({ success: true, saved: [] }); // table not there yet: the POS tries again
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
 // ── Customer calls and ratings from the table QR, for packaged POS clients ─────
 // Same rules as backend/services/serviceBridge.js poll(): keep in step.
 //   POST /api/sync/service/inbox   open calls (last 45 min) and ratings the POS has not stored yet
