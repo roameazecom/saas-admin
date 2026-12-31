@@ -1336,10 +1336,38 @@ app.post('/api/sync/gateway', async (req, res) => {
 // ─────────────────────────────────────────────────────────────────────────────
 
 // ── POST /api/login ───────────────────────────────────────────────────────────
+// Wrong passwords: 8 for one account or 30 from one address lock the login for 15 minutes.
+const LOGIN_LOCK_MS = 15 * 60 * 1000;
+const loginFailures = new Map(); // key -> { count, since }
+function loginKeys(req, email) {
+  const forwarded = String(req.headers['x-forwarded-for'] || '').split(',').pop().trim();
+  const ip = String(req.headers['cf-connecting-ip'] || forwarded || req.socket.remoteAddress || 'unknown');
+  return [['a:' + String(email).trim().toLowerCase().slice(0, 190), 8], ['i:' + ip.slice(0, 60), 30]];
+}
+function loginWaitMinutes(keys) {
+  const now = Date.now();
+  if (loginFailures.size > 5000) for (const [k, v] of loginFailures) if (now - v.since > LOGIN_LOCK_MS) loginFailures.delete(k);
+  let wait = 0;
+  for (const [key, max] of keys) {
+    const f = loginFailures.get(key);
+    if (!f) continue;
+    const left = f.since + LOGIN_LOCK_MS - now;
+    if (left <= 0) loginFailures.delete(key);
+    else if (f.count >= max) wait = Math.max(wait, Math.ceil(left / 60000));
+  }
+  return wait;
+}
+function loginFailed(keys) {
+  for (const [key] of keys) loginFailures.set(key, { count: (loginFailures.get(key)?.count || 0) + 1, since: Date.now() });
+}
+
 app.post('/api/login', async (req, res) => {
   try {
     const { email, password } = req.body;
-    if (!email || !password) return res.status(400).json({ error: 'Email and password required' });
+    if (typeof email !== 'string' || typeof password !== 'string' || !email || !password) return res.status(400).json({ error: 'Email and password required' });
+    const lockKeys = loginKeys(req, email);
+    const waitMinutes = loginWaitMinutes(lockKeys);
+    if (waitMinutes) return res.status(429).json({ code: 'LOGIN_LOCKED', error: `Too many wrong attempts. Try again in ${waitMinutes} minutes.` });
     
     // Ensure ACTIVATION_TOKEN_SECRET is present (fail-closed)
     getActivationTokenSecret();
@@ -1349,14 +1377,16 @@ app.post('/api/login', async (req, res) => {
       'SELECT id, name, email, role, phone, status, password_hash FROM saas_users WHERE LOWER(TRIM(email)) = ?',
       [String(email).trim().toLowerCase()]
     );
-    if (!users.length) return res.status(401).json({ error: 'Invalid email or password' });
+    if (!users.length) { loginFailed(lockKeys); return res.status(401).json({ error: 'Invalid email or password' }); }
     const user = users[0];
     if (user.status === 'suspended') return res.status(403).json({ error: 'Account suspended' });
 
     const authRes = verifyPassword(password, user.password_hash);
     if (!authRes.ok) {
+      loginFailed(lockKeys);
       return res.status(401).json({ error: 'Invalid email or password' });
     }
+    loginFailures.delete(lockKeys[0][0]);
 
     if (authRes.upgradeHash) {
       try {
@@ -1957,7 +1987,7 @@ app.get('/api/tickets', requireSaasAdminMiddleware, async (req, res) => {
   catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-app.post('/api/tickets', async (req, res) => {
+app.post('/api/tickets', requireSaasAdminMiddleware, async (req, res) => {
   try {
     const { ticketId, ticket_id, id, status, vendor_id, vendor_name, subject, description, priority } = req.body;
     const db = getDb();
