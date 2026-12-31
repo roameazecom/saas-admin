@@ -147,7 +147,7 @@ const SYNC_GATEWAY_TABLES = {
   // ── Billing / operational tables (have `synced` column on POS side) ─────────
   orders: {
     columns: ['id', 'sync_uuid', 'table_id', 'status', 'subtotal', 'tax_amount', 'total_amount', 'created_at', 'payment_type', 'customer_name', 'customer_phone', 'user_id', 'order_type', 'discount_amount', 'vendor_id', 'restaurant_id', 'location_id', 'notes', 'order_source', 'platform_order_id', 'platform_commission_pct'],
-    updateColumns: ['sync_uuid', 'status', 'subtotal', 'tax_amount', 'total_amount', 'payment_type', 'customer_name', 'customer_phone', 'user_id', 'order_type', 'discount_amount', 'restaurant_id', 'location_id', 'notes', 'order_source', 'platform_order_id', 'platform_commission_pct']
+    updateColumns: ['sync_uuid', 'table_id', 'status', 'subtotal', 'tax_amount', 'total_amount', 'payment_type', 'customer_name', 'customer_phone', 'user_id', 'order_type', 'discount_amount', 'restaurant_id', 'location_id', 'notes', 'order_source', 'platform_order_id', 'platform_commission_pct']
   },
   order_items: {
     columns: ['id', 'sync_uuid', 'order_id', 'order_sync_uuid', 'menu_item_id', 'kot_id', 'quantity', 'price', 'status', 'discount_amount', 'notes'],
@@ -327,6 +327,31 @@ async function placeCounterUser(db, values, rowId, vendorId, locationId, owner, 
 }
 const ORDER_CHILD_TABLES = new Set(['order_items', 'checkout_settlements', 'cancellations_log']);
 const USER_REF = { staff: 'user_id', leaves: 'user_id', orders: 'user_id', attendance: 'user_id', pos_sessions: 'user_id', checkout_settlements: 'created_by_user_id', cancellations_log: 'cancelled_by' };
+
+// A counter always sends a bill with all its items. An item it no longer has was taken off the bill there, so
+// it must go here too: otherwise reports count it and a new PC gets it back. Only items with a sync_uuid, only
+// bills accepted in this upload, and never for a bill sent without items: that may be a counter missing data.
+async function dropRemovedItems(db, vendorId, tables, accepted) {
+  const bills = new Set((accepted.orders || []).map(Number));
+  const itemsAccepted = new Set((accepted.order_items || []).map(Number));
+  const byBill = new Map();
+  for (const it of Array.isArray(tables.order_items) ? tables.order_items : []) {
+    const k = Number(it.order_id);
+    if (!byBill.has(k)) byBill.set(k, []);
+    byBill.get(k).push(it);
+  }
+  for (const bill of Array.isArray(tables.orders) ? tables.orders : []) {
+    if (!bill.sync_uuid || !bills.has(Number(bill.id))) continue;
+    const items = byBill.get(Number(bill.id)) || [];
+    if (!items.length || items.some((it) => !it.sync_uuid || !itemsAccepted.has(Number(it.id)))) continue;
+    const [[cloud] = []] = await db.query('SELECT id FROM orders WHERE sync_uuid = ? AND vendor_id = ? LIMIT 1', [bill.sync_uuid, vendorId]);
+    if (!cloud) continue;
+    await db.query(
+      `DELETE FROM order_items WHERE order_id = ? AND sync_uuid IS NOT NULL AND sync_uuid <> '' AND sync_uuid NOT IN (${items.map(() => '?').join(',')})`,
+      [cloud.id, ...items.map((it) => it.sync_uuid)]
+    );
+  }
+}
 
 async function rowOwners(db, tableName, ids, available) {
   const owners = new Map();
@@ -763,14 +788,19 @@ app.get('/api/sync/gateway/restore', async (req, res) => {
       ordersParams.push(requestedRestaurantId);
     }
     const [orders] = await cloudDb.query(
-      `SELECT * FROM orders WHERE ${ordersWhere.join(' AND ')} ORDER BY id ASC LIMIT 10000`,
+      `SELECT * FROM orders WHERE ${ordersWhere.join(' AND ')} ORDER BY id DESC LIMIT 10000`, // the newest bills when there are more
       ordersParams
-    ).catch(() => [[]]);
+    );
+    orders.reverse();
     const orderIds = (orders || []).map((order) => cleanPositiveInt(order.id)).filter(Boolean);
     let orderItems = [];
     if (orderIds.length > 0) {
-      const [items] = await cloudDb.query('SELECT * FROM order_items WHERE order_id IN (?) ORDER BY id ASC', [orderIds]).catch(() => [[]]);
-      orderItems = items || [];
+      // A failure here must fail the whole answer: bills without their items would look like empty bills.
+      for (let i = 0; i < orderIds.length; i += 500) {
+        const part = orderIds.slice(i, i + 500);
+        const [items] = await cloudDb.query(`SELECT * FROM order_items WHERE order_id IN (${part.map(() => '?').join(',')}) ORDER BY id ASC`, part);
+        orderItems.push(...items);
+      }
     }
 
     const areas = await fetchSafeTable(
@@ -831,13 +861,20 @@ app.get('/api/sync/gateway/restore', async (req, res) => {
 
     const users = await fetchSafeTable(
       'users',
-      ['id', 'vendor_id', 'restaurant_id', 'location_id', 'name', 'email', 'role', 'is_active', 'created_at']
+      ['id', 'vendor_id', 'restaurant_id', 'location_id', 'name', 'email', 'phone', 'role', 'is_active', 'created_at']
     );
 
     const roles = await fetchSafeTable(
       'roles',
       ['id', 'vendor_id', 'restaurant_id', 'location_id', 'name', 'permissions', 'created_at']
     );
+
+    // What else the counter uploads: the same columns come back.
+    const records = {};
+    for (const t of ['cancellations_log', 'attendance', 'leaves', 'expenses', 'staff', 'staff_advances', 'vehicles', 'vehicle_trips']) {
+      const spec = SYNC_GATEWAY_TABLES[t];
+      records[t] = spec ? await fetchSafeTable(t, [...new Set(['id', 'vendor_id', 'location_id', ...spec.columns])]) : [];
+    }
 
     return res.json({
       success: true,
@@ -862,7 +899,8 @@ app.get('/api/sync/gateway/restore', async (req, res) => {
         vendor_payments:      vendorPayments || [],
         pos_sessions:         posSessions || [],
         users:                users || [],
-        roles:                roles || []
+        roles:                roles || [],
+        ...records
       },
       restored: {
         orders:            (orders || []).length,
@@ -1157,6 +1195,8 @@ app.post('/api/sync/gateway', async (req, res) => {
     for (const tableName of Object.keys(SYNC_GATEWAY_TABLES).filter((name) => name !== 'orders' && !MASTER_FIRST.includes(name))) {
       record(tableName, await upsertGatewayRows(db, tableName, incomingTables[tableName], claims, scope, context));
     }
+
+    await dropRemovedItems(db, claims.vendorId, incomingTables, accepted).catch((e) => { warnings.order_items_removed = e.message; });
 
     return res.json({
       success: true,
