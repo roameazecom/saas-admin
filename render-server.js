@@ -922,6 +922,92 @@ app.get('/api/sync/gateway/restore', async (req, res) => {
   }
 });
 
+// ── Online ordering channels per restaurant (QuickerBite now; Zomato/Swiggy later) ──
+// The SaaS admin switches a channel on or off for a restaurant. The online server
+// (backend/routes/channels.js) lets the owner connect only switched-on channels.
+// Switching off also revokes the restaurant's live links, so orders stop at once.
+// Keep this list in step with backend/services/channels/registry.js.
+const ONLINE_CHANNELS = [
+  { id: 'QUICKERBITE', name: 'QuickerBite', available: true },
+  { id: 'ZOMATO', name: 'Zomato', available: false },
+  { id: 'SWIGGY', name: 'Swiggy', available: false }
+];
+const ensureChannelSettingsTable = () => getDb().query(`CREATE TABLE IF NOT EXISTS channel_settings (
+    vendor_id INT NOT NULL,
+    channel VARCHAR(20) NOT NULL,
+    enabled TINYINT NOT NULL DEFAULT 0,
+    updated_by VARCHAR(80) NULL DEFAULT NULL,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (vendor_id, channel)
+  )`);
+
+app.get('/api/vendors/:id/channels', requireSaasAdminMiddleware, async (req, res) => {
+  try {
+    const vendorId = cleanPositiveInt(req.params.id);
+    if (!vendorId) return res.status(400).json({ error: 'Invalid restaurant' });
+    await ensureChannelSettingsTable();
+    const [settings] = await getDb().query('SELECT channel, enabled, updated_at FROM channel_settings WHERE vendor_id = ?', [vendorId]);
+    // channel_links is created by the online server on start-up; missing table = no links yet
+    const [links] = await getDb().query(
+      `SELECT id, channel, location_id, external_outlet_name, created_at, last_seen_at FROM channel_links
+       WHERE vendor_id = ? AND status = 'active' ORDER BY created_at DESC`, [vendorId]
+    ).catch(() => [[]]);
+    const on = new Map((settings || []).map((s) => [String(s.channel).toUpperCase(), s]));
+    res.json({
+      channels: ONLINE_CHANNELS.map((c) => ({
+        id: c.id, name: c.name, available: c.available,
+        enabled: Number(on.get(c.id)?.enabled || 0) === 1,
+        updated_at: on.get(c.id)?.updated_at || null
+      })),
+      links: (links || []).map((l) => ({ id: l.id, channel: l.channel, location_id: l.location_id, outlet_name: l.external_outlet_name, created_at: l.created_at, last_seen_at: l.last_seen_at }))
+    });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.put('/api/vendors/:id/channels/:channel', requireSaasAdminMiddleware, async (req, res) => {
+  try {
+    const vendorId = cleanPositiveInt(req.params.id);
+    const ch = ONLINE_CHANNELS.find((c) => c.id === String(req.params.channel || '').toUpperCase());
+    const enabled = req.body && req.body.enabled === true;
+    if (!vendorId) return res.status(400).json({ error: 'Invalid restaurant' });
+    if (!ch) return res.status(404).json({ error: 'Unknown channel' });
+    if (enabled && !ch.available) return res.status(400).json({ error: `${ch.name} is not available yet (needs partner approval).` });
+    const [v] = await getDb().query('SELECT id FROM vendors WHERE id = ? LIMIT 1', [vendorId]);
+    if (!v || !v.length) return res.status(404).json({ error: 'Restaurant not found' });
+    await ensureChannelSettingsTable();
+    await getDb().query(
+      `INSERT INTO channel_settings (vendor_id, channel, enabled, updated_by, updated_at) VALUES (?, ?, ?, 'saas_admin', NOW())
+       ON DUPLICATE KEY UPDATE enabled = VALUES(enabled), updated_by = VALUES(updated_by), updated_at = NOW()`,
+      [vendorId, ch.id, enabled ? 1 : 0]
+    );
+    let revoked = 0;
+    if (!enabled) {
+      const [r] = await getDb().query(
+        "UPDATE channel_links SET status = 'revoked', revoked_at = NOW(), revoked_by = 'saas_admin' WHERE vendor_id = ? AND channel = ? AND status = 'active'",
+        [vendorId, ch.id]
+      ).catch(() => [{ affectedRows: 0 }]);
+      revoked = Number(r?.affectedRows || 0);
+    }
+    await audit(enabled ? 'CHANNEL_ENABLED' : 'CHANNEL_DISABLED', `Vendor #${vendorId}: ${ch.name}${revoked ? ` (${revoked} link(s) disconnected)` : ''}`);
+    res.json({ success: true, channel: ch.id, enabled, revoked });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/vendors/:id/channels/links/:linkId/revoke', requireSaasAdminMiddleware, async (req, res) => {
+  try {
+    const vendorId = cleanPositiveInt(req.params.id);
+    const linkId = String(req.params.linkId || '');
+    if (!vendorId || !/^[0-9a-f-]{36}$/i.test(linkId)) return res.status(400).json({ error: 'Invalid restaurant or connection' });
+    const [r] = await getDb().query(
+      "UPDATE channel_links SET status = 'revoked', revoked_at = NOW(), revoked_by = 'saas_admin' WHERE id = ? AND vendor_id = ? AND status = 'active'",
+      [linkId, vendorId]
+    );
+    if (!r || !r.affectedRows) return res.status(404).json({ error: 'Connection not found or already removed' });
+    await audit('CHANNEL_LINK_REVOKED', `Vendor #${vendorId}: connection ${linkId}`);
+    res.json({ success: true });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
 
 // ── Restaurant login accounts (owner / admin / manager) ─────────────────────────
 // Everyone who can sign in, with their role. SaaS admins can change a role (see staff_role_changes) and set
@@ -1278,6 +1364,64 @@ app.post('/api/sync/service/status', async (req, res) => {
   } catch (e) {
     res.status(500).json({ success: false, error: e.message });
   }
+});
+
+// ── Online channel orders (QuickerBite) for packaged POS clients ──────────────
+// Same SQL as backend/services/channels/orders.js fetchForPos / applyPosDecisions: keep in step.
+//   POST /api/sync/channel-orders/inbox      undecided + recently changed orders ('new' → 'pending_acceptance')
+//   POST /api/sync/channel-orders/decisions  the cashier's accepted / rejected, read by QuickerBite on its next send
+app.post('/api/sync/channel-orders/inbox', async (req, res) => {
+  const claims = qrGatewayClaims(req, res); if (!claims) return;
+  const vendorId = Number(claims.vendorId);
+  const locationId = cleanPositiveInt(req.body && req.body.location_id);
+  try {
+    const db = getDb();
+    const [rows] = await db.query(
+      `SELECT id, channel, external_order_id, external_order_number, external_state, service_type, customer_name,
+              pickup_token, customer_notes, payment_method, paid, payable_amount, items_json, placed_at, ready_by, status, location_id
+       FROM channel_order_inbox
+       WHERE vendor_id = ? AND (location_id = ? OR location_id IS NULL)
+         AND (status IN ('new', 'pending_acceptance') OR updated_at >= (NOW() - INTERVAL 6 HOUR))
+       ORDER BY id DESC LIMIT 100`,
+      [vendorId, locationId]
+    );
+    const fresh = rows.filter((r) => r.status === 'new').map((r) => r.id);
+    if (fresh.length) {
+      await db.query(
+        `UPDATE channel_order_inbox SET status = 'pending_acceptance', updated_at = NOW()
+         WHERE vendor_id = ? AND status = 'new' AND id IN (${fresh.map(() => '?').join(', ')})`,
+        [vendorId, ...fresh]
+      );
+    }
+    res.json({ success: true, orders: rows });
+  } catch (e) {
+    if (/doesn't exist/i.test(e.message)) return res.json({ success: true, orders: [] });
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
+app.post('/api/sync/channel-orders/decisions', async (req, res) => {
+  const claims = qrGatewayClaims(req, res); if (!claims) return;
+  const vendorId = Number(claims.vendorId);
+  const decisions = Array.isArray(req.body && req.body.decisions) ? req.body.decisions.slice(0, 100) : [];
+  const db = getDb();
+  const updated = [];
+  for (const d of decisions) {
+    const id = String((d && d.external_order_id) || '').slice(0, 64);
+    const channel = String((d && d.channel) || 'QUICKERBITE').toUpperCase().slice(0, 20);
+    if (!/^[A-Za-z0-9-]{8,64}$/.test(id) || !['accepted', 'rejected'].includes(d.status)) continue;
+    try {
+      await db.query(
+        `UPDATE channel_order_inbox SET status = ?, local_order_id = ?, reject_reason = ?, decided_at = NOW(), updated_at = NOW()
+         WHERE channel = ? AND external_order_id = ? AND vendor_id = ? AND status IN ('new', 'pending_acceptance')`,
+        [d.status, cleanPositiveInt(d.local_order_id),
+          d.status === 'rejected' ? (String(d.reject_reason || '').slice(0, 200) || 'Not accepted by the restaurant') : null,
+          channel, id, vendorId]
+      );
+      updated.push(id); // also when already decided: the POS may stop retrying
+    } catch (e) { /* retried by the POS */ }
+  }
+  res.json({ success: true, updated });
 });
 
 // ── POST /api/sync/gateway (HTTPS Sync Gateway for packaged POS clients) ──────
